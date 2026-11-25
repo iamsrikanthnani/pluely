@@ -2,8 +2,11 @@
 mod activate;
 mod api;
 mod capture;
+mod claude_cli;
 mod db;
 mod shortcuts;
+mod stt_local;
+mod stt_parakeet;
 mod window;
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Manager, WebviewWindow};
@@ -98,6 +101,19 @@ pub fn run() {
             activate::secure_storage_get,
             activate::secure_storage_remove,
             api::transcribe_audio,
+            claude_cli::claude_cli_stream,
+            claude_cli::claude_cli_cancel,
+            claude_cli::claude_cli_check,
+            stt_local::local_stt_model_status,
+            stt_local::local_stt_download_model,
+            stt_local::local_stt_transcribe,
+            stt_parakeet::local_parakeet_model_status,
+            stt_parakeet::local_parakeet_download_models,
+            stt_parakeet::local_parakeet_transcribe,
+            stt_parakeet::local_parakeet_stream_start,
+            stt_parakeet::local_parakeet_stream_feed,
+            stt_parakeet::local_parakeet_stream_stop,
+            stt_parakeet::local_parakeet_stream_flush,
             api::chat_stream_response,
             api::fetch_models,
             api::fetch_prompts,

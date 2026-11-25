@@ -1,5 +1,14 @@
 export const AI_PROVIDERS = [
   {
+    // Handled in-app (see claude-cli.function.ts): runs the user's own `claude` CLI so
+    // replies use their Claude subscription login. The curl only declares variables;
+    // {{IMAGE}} enables screenshot input (passed to the CLI as files).
+    id: "claude-code-cli",
+    curl: `curl local://claude-code -d '{"model": "{{MODEL}}", "system": "{{SYSTEM_PROMPT}}", "text": "{{TEXT}}", "image": "{{IMAGE}}"}'`,
+    responseContentPath: "text",
+    streaming: true,
+  },
+  {
     id: "openai",
     curl: `curl https://api.openai.com/v1/chat/completions \\
   -H "Content-Type: application/json" \\

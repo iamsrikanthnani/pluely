@@ -9,6 +9,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { TYPE_PROVIDER } from "@/types";
 import curl2Json from "@bany/curl-to-json";
 import { shouldUsePluelyAPI } from "./pluely.api";
+import { fetchLocalSTT, isLocalSttProvider } from "./local-stt.function";
 
 // Pluely STT function
 async function fetchPluelySTT(audio: File | Blob): Promise<string> {
@@ -53,6 +54,15 @@ export async function fetchSTT(params: STTParams): Promise<string> {
 
   try {
     const { provider, selectedProvider, audio } = params;
+
+    // Fully local engines (Whisper / Parakeet) bypass HTTP entirely
+    if (isLocalSttProvider(selectedProvider?.provider)) {
+      return await fetchLocalSTT(
+        selectedProvider.provider,
+        selectedProvider.variables,
+        audio
+      );
+    }
 
     // Check if we should use Pluely API instead
     const usePluelyAPI = await shouldUsePluelyAPI();

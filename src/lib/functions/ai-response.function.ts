@@ -11,6 +11,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import curl2Json from "@bany/curl-to-json";
 import { shouldUsePluelyAPI } from "./pluely.api";
+import { CLAUDE_CLI_ID, fetchClaudeCliResponse } from "./claude-cli.function";
 import { CHUNK_POLL_INTERVAL_MS } from "../chat-constants";
 import { getResponseSettings, RESPONSE_LENGTHS, LANGUAGES } from "@/lib";
 import { MARKDOWN_FORMATTING_INSTRUCTIONS } from "@/config/constants";
@@ -199,6 +200,18 @@ export async function* fetchAIResponse(params: {
         userMessage,
         imagesBase64,
         history,
+        signal,
+      });
+      return;
+    }
+    // Local Claude Code CLI: spawned by the Rust side, no HTTP request
+    if (selectedProvider?.provider === CLAUDE_CLI_ID) {
+      yield* fetchClaudeCliResponse({
+        variables: selectedProvider.variables,
+        systemPrompt: enhancedSystemPrompt,
+        history,
+        userMessage,
+        imagesBase64,
         signal,
       });
       return;

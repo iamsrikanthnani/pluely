@@ -163,6 +163,9 @@ async fn run_vad_capture(
             // Apply noise gate BEFORE VAD (critical for accuracy)
             let mono = apply_noise_gate(&mono, config.noise_gate_threshold);
 
+            // Live local streaming STT (no-op unless a Parakeet stream is active)
+            crate::stt_parakeet::tap_audio(&mono, sr);
+
             let (rms, peak) = calculate_audio_metrics(&mono);
             let is_speech = rms > config.sensitivity_rms || peak > config.peak_threshold;
 
@@ -286,6 +289,9 @@ async fn run_continuous_capture(
         config.max_recording_duration_secs,
     );
 
+    // Batch samples for the live local-STT tap (no-op unless a Parakeet stream is active)
+    let mut tap_batch: Vec<f32> = Vec::with_capacity(2048);
+
     // Accumulate audio - check stop flag on EVERY sample for immediate response
     loop {
         // Check stop flag FIRST on every iteration for immediate stopping
@@ -302,6 +308,11 @@ async fn run_continuous_capture(
                         }
 
                         audio_buffer.push(sample);
+                        tap_batch.push(sample);
+                        if tap_batch.len() >= 2048 {
+                            crate::stt_parakeet::tap_audio(&tap_batch, sr);
+                            tap_batch.clear();
+                        }
 
                         let elapsed = start_time.elapsed();
 

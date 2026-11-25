@@ -33,6 +33,7 @@ export const SystemAudio = (props: useSystemAudioType) => {
     isProcessing,
     isAIProcessing,
     lastTranscription,
+    liveTranscript,
     lastAIResponse,
     error,
     setupRequired,
@@ -282,6 +283,17 @@ export const SystemAudio = (props: useSystemAudioType) => {
 
             <ScrollArea className="flex-1 min-h-0" ref={scrollAreaRef}>
               <div className="p-2 space-y-2">
+                {/* Live streaming transcript (local Parakeet): text appears while speaking */}
+                {capturing && liveTranscript && (
+                  <div className="rounded-lg border border-primary/20 bg-primary/5 p-2">
+                    <p className="text-[11px] text-muted-foreground">
+                      <span className="font-semibold">Live:</span>{" "}
+                      {liveTranscript}
+                      <span className="inline-block w-1.5 h-3 bg-primary animate-pulse ml-0.5 align-middle" />
+                    </p>
+                  </div>
+                )}
+
                 {/* Screenshot Preview */}
                 {screenshotImage && (
                   <div className="flex items-center gap-2 p-2 rounded-lg bg-primary/5 border border-primary/20">
