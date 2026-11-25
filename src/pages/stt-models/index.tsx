@@ -1,0 +1,276 @@
+import { useMemo, useState } from "react";
+import { PageLayout } from "@/layouts";
+import { Button, Input, Badge } from "@/components";
+import {
+  DownloadIcon,
+  Trash2Icon,
+  CheckCircle2Icon,
+  XIcon,
+  Loader2Icon,
+  SearchIcon,
+  ZapIcon,
+  StarIcon,
+} from "lucide-react";
+import { useApp } from "@/contexts";
+import { useSttModels, progressKey, SttModel } from "@/hooks/useSttModels";
+import { LOCAL_MODELS_ID } from "@/lib/functions/local-stt.function";
+import { cn } from "@/lib/utils";
+
+const fmtSize = (bytes: number) =>
+  bytes >= 1e9 ? `${(bytes / 1e9).toFixed(2)} GB` : `${Math.round(bytes / 1e6)} MB`;
+
+type Filter = "all" | "recommended" | "streaming" | "downloaded";
+
+const ModelCard = ({
+  model,
+  quant,
+  setQuant,
+  state,
+}: {
+  model: SttModel;
+  quant: string;
+  setQuant: (q: string) => void;
+  state: ReturnType<typeof useSttModels>;
+}) => {
+  const { selectedSttProvider, onSetSelectedSttProvider } = useApp();
+  const { progress, download, cancel, remove } = state;
+  const q = model.quants.find((x) => x.quant === quant) ?? model.quants[0];
+  const prog = progress[progressKey(model.id, q.quant)];
+  const busy = q.downloading || prog?.state === "downloading" || prog?.state === "verifying";
+  const pct = prog && prog.total > 0 ? Math.min(100, (prog.downloaded / prog.total) * 100) : 0;
+  const active =
+    selectedSttProvider.provider === LOCAL_MODELS_ID &&
+    selectedSttProvider.variables?.MODEL === `${model.id}|${q.quant}`;
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
+
+  const use = () =>
+    onSetSelectedSttProvider({
+      provider: LOCAL_MODELS_ID,
+      variables: { ...(selectedSttProvider.variables ?? {}), MODEL: `${model.id}|${q.quant}` },
+    });
+
+  return (
+    <div className={cn("rounded-lg border p-4 space-y-3", active && "border-primary bg-primary/5")}>
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0 space-y-1">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <h3 className="text-sm font-semibold">{model.name}</h3>
+            {model.curated && (
+              <Badge variant="secondary" className="gap-1">
+                <StarIcon /> Recommended
+              </Badge>
+            )}
+            {model.streaming && (
+              <Badge variant="outline" className="gap-1">
+                <ZapIcon /> Streaming
+              </Badge>
+            )}
+            <Badge variant="outline">{model.family}</Badge>
+            {model.parameters && <Badge variant="outline">{model.parameters}</Badge>}
+            {active && (
+              <Badge className="gap-1">
+                <CheckCircle2Icon /> In use
+              </Badge>
+            )}
+          </div>
+          <p className="text-xs text-muted-foreground">{model.description}</p>
+          <p className="text-[11px] text-muted-foreground/80">
+            {model.languages.length === 0
+              ? "Language-agnostic"
+              : model.languages.length <= 4
+              ? model.languages.join(", ")
+              : `${model.languages.length} languages`}
+            {model.translate && " · translation"}
+            {model.license && ` · ${model.license}`}
+          </p>
+        </div>
+
+        <select
+          value={q.quant}
+          onChange={(e) => setQuant(e.target.value)}
+          disabled={busy}
+          className="h-8 rounded-md border bg-background px-2 text-xs"
+          title="Quantization: smaller is faster and lighter, larger is more accurate"
+        >
+          {model.quants.map((x) => (
+            <option key={x.quant} value={x.quant}>
+              {x.quant} · {fmtSize(x.size)}
+              {x.downloaded ? " ✓" : ""}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      {busy && (
+        <div className="space-y-1">
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+            <div
+              className={cn("h-full bg-primary transition-all", prog?.state === "verifying" && "animate-pulse")}
+              style={{ width: `${prog?.state === "verifying" ? 100 : pct}%` }}
+            />
+          </div>
+          <p className="text-[11px] text-muted-foreground">
+            {prog?.state === "verifying"
+              ? "Verifying checksum…"
+              : prog && prog.total > 0
+              ? `${fmtSize(prog.downloaded)} of ${fmtSize(prog.total)} (${pct.toFixed(0)}%)`
+              : "Starting…"}
+          </p>
+        </div>
+      )}
+
+      {(prog?.state === "error" || deleteError) && (
+        <p className="text-xs text-destructive">{prog?.error || deleteError}</p>
+      )}
+
+      <div className="flex items-center gap-2">
+        {q.downloaded ? (
+          <>
+            <Button size="sm" variant={active ? "secondary" : "default"} onClick={use} disabled={active}>
+              {active ? "In use" : "Use this model"}
+            </Button>
+            {confirmDelete ? (
+              <>
+                <Button
+                  size="sm"
+                  variant="destructive"
+                  onClick={async () => {
+                    try {
+                      await remove(model.id, q.quant);
+                      setDeleteError("");
+                    } catch (e) {
+                      setDeleteError(String(e));
+                    }
+                    setConfirmDelete(false);
+                  }}
+                >
+                  Delete {fmtSize(q.size)}
+                </Button>
+                <Button size="sm" variant="ghost" onClick={() => setConfirmDelete(false)}>
+                  Keep
+                </Button>
+              </>
+            ) : (
+              <Button size="sm" variant="outline" onClick={() => setConfirmDelete(true)} disabled={busy}>
+                <Trash2Icon className="h-3.5 w-3.5" /> Delete
+              </Button>
+            )}
+          </>
+        ) : busy ? (
+          <Button size="sm" variant="outline" onClick={() => cancel(model.id, q.quant)}>
+            {prog?.state === "verifying" ? (
+              <Loader2Icon className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <XIcon className="h-3.5 w-3.5" />
+            )}
+            Cancel
+          </Button>
+        ) : (
+          <Button size="sm" onClick={() => download(model.id, q.quant)}>
+            <DownloadIcon className="h-3.5 w-3.5" />
+            {q.partial > 0 ? `Resume (${fmtSize(q.partial)} done)` : `Download ${fmtSize(q.size)}`}
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+};
+
+const SttModels = () => {
+  const state = useSttModels();
+  const { models, loading, error } = state;
+  const { selectedSttProvider } = useApp();
+
+  const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState<Filter>("recommended");
+  const [quants, setQuants] = useState<Record<string, string>>({});
+
+  const quantFor = (m: SttModel) =>
+    quants[m.id] ??
+    m.quants.find((x) => x.downloaded)?.quant ??
+    (m.quants.some((x) => x.quant === m.default_quant) ? m.default_quant : m.quants[0].quant);
+
+  const visible = useMemo(() => {
+    const t = query.trim().toLowerCase();
+    return models.filter((m) => {
+      if (filter === "recommended" && !m.curated) return false;
+      if (filter === "streaming" && !m.streaming) return false;
+      if (filter === "downloaded" && !m.quants.some((q) => q.downloaded)) return false;
+      if (!t) return true;
+      return `${m.name} ${m.family} ${m.description} ${m.id}`.toLowerCase().includes(t);
+    });
+  }, [models, query, filter]);
+
+  const downloadedCount = models.filter((m) => m.quants.some((q) => q.downloaded)).length;
+  const usingLocal = selectedSttProvider.provider === LOCAL_MODELS_ID;
+
+  return (
+    <PageLayout
+      title="Speech Models"
+      description="Download, manage and choose offline speech-to-text models. Everything runs on your device."
+    >
+      <div className="flex flex-col gap-3">
+        <div className="relative">
+          <SearchIcon className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
+          <Input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder={`Search ${models.length} models (name, family, language…)`}
+            className="pl-8"
+          />
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {(
+            [
+              ["recommended", "Recommended"],
+              ["streaming", "Streaming"],
+              ["downloaded", `Downloaded (${downloadedCount})`],
+              ["all", `All (${models.length})`],
+            ] as [Filter, string][]
+          ).map(([k, label]) => (
+            <Button
+              key={k}
+              size="sm"
+              variant={filter === k ? "default" : "outline"}
+              className="h-7 text-xs"
+              onClick={() => setFilter(k)}
+            >
+              {label}
+            </Button>
+          ))}
+        </div>
+        {!usingLocal && downloadedCount > 0 && (
+          <p className="text-xs text-muted-foreground">
+            Click “Use this model” on a downloaded model to switch your speech provider to it.
+          </p>
+        )}
+      </div>
+
+      {error && <p className="text-xs text-destructive">{error}</p>}
+      {loading && <p className="text-xs text-muted-foreground">Loading models…</p>}
+
+      <div className="flex flex-col gap-3">
+        {visible.map((m) => (
+          <ModelCard
+            key={m.id}
+            model={m}
+            state={state}
+            quant={quantFor(m)}
+            setQuant={(q) => setQuants((prev) => ({ ...prev, [m.id]: q }))}
+          />
+        ))}
+        {!loading && visible.length === 0 && (
+          <p className="text-xs text-muted-foreground">No models match.</p>
+        )}
+      </div>
+
+      <p className="text-[11px] text-muted-foreground/70">
+        Model catalog and engine from Handy and transcribe.cpp (MIT). Models are downloaded from Hugging Face and
+        are subject to their own licences.
+      </p>
+    </PageLayout>
+  );
+};
+
+export default SttModels;

@@ -51,12 +51,13 @@ ringbuf = "0.4.8"
 tauri-plugin-shell = "2.3.1"
 tauri-plugin-sql = { version = "2", features = ["sqlite"] }
 tauri-plugin-posthog = "0.2.4"
-whisper-rs = "0.14"
+transcribe-cpp = { version = "0.4.2", default-features = false }
+sha2 = "0.10"
 parakeet-rs = { version = "=0.4.4", features = ["multitalker"] }
 tauri-plugin-machine-uid = "0.1.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-whisper-rs = { version = "0.14", features = ["metal"] }
+transcribe-cpp = { version = "0.4.2", default-features = false, features = ["metal"] }
 tauri-plugin-macos-permissions = "2"
 cidre = "0.11.3"
 tauri-nspanel = { git = "https://github.com/ahkohd/tauri-nspanel", branch = "v2" }

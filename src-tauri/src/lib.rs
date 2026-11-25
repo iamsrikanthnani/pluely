@@ -5,6 +5,7 @@ mod capture;
 mod claude_cli;
 mod db;
 mod shortcuts;
+mod stt_catalog;
 mod stt_local;
 mod stt_parakeet;
 mod window;
@@ -104,9 +105,11 @@ pub fn run() {
             claude_cli::claude_cli_stream,
             claude_cli::claude_cli_cancel,
             claude_cli::claude_cli_check,
-            stt_local::local_stt_model_status,
-            stt_local::local_stt_download_model,
-            stt_local::local_stt_transcribe,
+            stt_catalog::stt_catalog_list,
+            stt_catalog::stt_catalog_download,
+            stt_catalog::stt_catalog_cancel,
+            stt_catalog::stt_catalog_delete,
+            stt_catalog::stt_catalog_transcribe,
             stt_parakeet::local_parakeet_model_status,
             stt_parakeet::local_parakeet_download_models,
             stt_parakeet::local_parakeet_transcribe,

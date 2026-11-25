@@ -13,6 +13,7 @@ import {
   GlobeIcon,
   BugIcon,
   MessageSquareTextIcon,
+  CpuIcon,
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { useApp } from "@/contexts";
@@ -61,6 +62,11 @@ export const useMenuItems = () => {
       icon: AudioLinesIcon,
       label: "Audio",
       href: "/audio",
+    },
+    {
+      icon: CpuIcon,
+      label: "Speech Models",
+      href: "/speech-models",
     },
     {
       icon: SquareSlashIcon,

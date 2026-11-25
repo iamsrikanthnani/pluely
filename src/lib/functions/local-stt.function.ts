@@ -1,11 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import { blobToBase64 } from "./common.function";
 
-export const LOCAL_WHISPER_ID = "local-whisper";
+export const LOCAL_MODELS_ID = "local-models";
 export const LOCAL_PARAKEET_ID = "local-parakeet";
 
 export const isLocalSttProvider = (id?: string) =>
-  id === LOCAL_WHISPER_ID || id === LOCAL_PARAKEET_ID;
+  id === LOCAL_MODELS_ID || id === LOCAL_PARAKEET_ID;
 
 /**
  * Decode any browser-supported audio (webm/ogg/wav) to 16 kHz mono 16-bit WAV.
@@ -88,25 +88,16 @@ export async function fetchLocalSTT(
       });
     }
 
-    const model = (vars.MODEL || "base.en").trim();
-    const status = await invoke<{ downloaded: boolean }>(
-      "local_stt_model_status",
-      { model }
-    );
-    if (!status.downloaded) {
-      if (!downloading.has(model)) {
-        downloading.add(model);
-        invoke("local_stt_download_model", { model })
-          .catch((e) => console.error("Model download failed:", e))
-          .finally(() => downloading.delete(model));
-      }
-      return `Downloading Whisper model "${model}"... try again in a moment.`;
+    // Catalog model chosen in Speech Models ("<id>|<quant>")
+    const [modelId, quant] = (vars.MODEL || "").split("|");
+    if (!modelId || !quant) {
+      return "No local model selected. Open Speech Models and click “Use this model”.";
     }
-
     const wav = await toWav16kMono(audio);
-    return await invoke<string>("local_stt_transcribe", {
+    return await invoke<string>("stt_catalog_transcribe", {
       audioBase64: await blobToBase64(wav),
-      model,
+      id: modelId,
+      quant,
       language: vars.LANGUAGE || null,
     });
   } catch (error) {

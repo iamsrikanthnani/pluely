@@ -8,9 +8,9 @@ export const SPEECH_TO_TEXT_PROVIDERS = [
     streaming: true,
   },
   {
-    id: "local-whisper",
-    name: "Local Whisper (offline)",
-    curl: `curl local://whisper -F "file={{AUDIO}}" -F "model={{MODEL}}"`,
+    id: "local-models",
+    name: "Local Models (offline, manage in Speech Models)",
+    curl: `curl local://models -F "file={{AUDIO}}" -F "language={{LANGUAGE}}"`,
     responseContentPath: "text",
     streaming: false,
   },
