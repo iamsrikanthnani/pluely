@@ -296,6 +296,9 @@ export const SystemAudio = (props: useSystemAudioType) => {
                 )}
 
                 {/* Per-reply timing */}
+                {isAIProcessing && !lastAIResponse && (
+                  <p className="text-[10px] text-muted-foreground/70">⏱ waiting for the first word…</p>
+                )}
                 {latency && !isAIProcessing && (
                   <p className="text-[10px] text-muted-foreground/70" title="Time from the end of your speech to the answer">
                     ⏱ speech→text {latency.stt_ms != null ? `${Math.round(latency.stt_ms)} ms` : "–"} · first word{" "}

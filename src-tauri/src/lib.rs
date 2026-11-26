@@ -32,6 +32,8 @@ fn get_app_version() -> String {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Route the speech engine's (very chatty) native logs into the log crate instead of stderr.
+    transcribe_cpp::init_logging();
     let mut builder = tauri::Builder::default()
         .plugin(
             tauri_plugin_sql::Builder::default()
@@ -80,11 +82,15 @@ pub fn run() {
             cli_agent::cli_agent_models,
             cli_agent::cli_agent_warm,
             cli_agent::cli_agent_stop,
+            cli_agent::cli_agent_state,
             stt_catalog::stt_catalog_list,
             stt_catalog::stt_catalog_download,
             stt_catalog::stt_catalog_cancel,
             stt_catalog::stt_catalog_delete,
             stt_catalog::stt_catalog_transcribe,
+            stt_catalog::stt_catalog_stream_start,
+            stt_catalog::stt_catalog_stream_flush,
+            stt_catalog::stt_catalog_stream_stop,
             stt_parakeet::local_parakeet_model_status,
             stt_parakeet::local_parakeet_download_models,
             stt_parakeet::local_parakeet_transcribe,

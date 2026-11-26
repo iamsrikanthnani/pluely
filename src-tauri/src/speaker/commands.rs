@@ -165,6 +165,7 @@ async fn run_vad_capture(
 
             // Live local streaming STT (no-op unless a Parakeet stream is active)
             crate::stt_parakeet::tap_audio(&mono, sr);
+            crate::stt_catalog::tap_audio(&mono, sr);
 
             let (rms, peak) = calculate_audio_metrics(&mono);
             let is_speech = rms > config.sensitivity_rms || peak > config.peak_threshold;
@@ -311,6 +312,7 @@ async fn run_continuous_capture(
                         tap_batch.push(sample);
                         if tap_batch.len() >= 2048 {
                             crate::stt_parakeet::tap_audio(&tap_batch, sr);
+                            crate::stt_catalog::tap_audio(&tap_batch, sr);
                             tap_batch.clear();
                         }
 

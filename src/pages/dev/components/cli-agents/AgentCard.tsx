@@ -9,6 +9,8 @@ import {
   QODER_CLI_ID,
   checkCliAgent,
   modelVar,
+  getCliState,
+  CliState,
   warmCliAgent,
   getCliMetrics,
   subscribeCliMetrics,
@@ -46,6 +48,18 @@ export const AgentCard = ({ agent }: { agent: CliAgentName }) => {
   const active = selectedAIProvider.provider === cfg.providerId;
   const [model, setModel] = useState<string>(active ? modelVar(selectedAIProvider.variables) : agent === "claude" ? "haiku" : "");
   const [warming, setWarming] = useState(false);
+  const [live, setLive] = useState<CliState | null>(null);
+  // Live process badge (cheap, non-blocking call)
+  useEffect(() => {
+    let alive = true;
+    const tick = () => getCliState(agent).then((st) => alive && setLive(st)).catch(() => {});
+    tick();
+    const t = setInterval(tick, 2000);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, [agent]);
   const metrics = useSyncExternalStore(subscribeCliMetrics, getCliMetrics).filter((m) => m.agent === agent).slice(0, 6);
 
   const refresh = useCallback(async () => {
@@ -82,6 +96,28 @@ export const AgentCard = ({ agent }: { agent: CliAgentName }) => {
           {active && (
             <Badge className="gap-1">
               <CheckCircle2Icon /> Active AI provider
+            </Badge>
+          )}
+          {live && status?.installed && (
+            <Badge
+              variant="outline"
+              className={
+                live.state === "ready"
+                  ? "border-emerald-500/50 text-emerald-600"
+                  : live.state === "busy"
+                  ? "border-sky-500/50 text-sky-600"
+                  : live.state === "warming"
+                  ? "border-amber-500/50 text-amber-600"
+                  : "text-muted-foreground"
+              }
+              title={
+                live.state === "cold"
+                  ? "No process running: the next reply starts one (slow). Click Warm up."
+                  : `Process running ${live.uptime_s}s, idle ${live.idle_s}s`
+              }
+            >
+              {live.state === "ready" ? "● Warm" : live.state === "busy" ? "● Answering" : live.state === "warming" ? "● Starting" : "○ Cold"}
+              {live.model ? ` · ${live.model}` : ""}
             </Badge>
           )}
         </div>
@@ -133,7 +169,7 @@ export const AgentCard = ({ agent }: { agent: CliAgentName }) => {
           <div className="space-y-1.5">
             <p className="text-[11px] font-medium text-muted-foreground">Model (from your subscription)</p>
             <div className="flex flex-wrap items-center gap-2">
-              <CliModelPicker agent={agent} value={model} onChange={(m) => { setModel(m); if (active) onSetSelectedAIProvider({ provider: cfg.providerId, variables: { model: m } }); }} />
+              <CliModelPicker compact agent={agent} value={model} onChange={(m) => { setModel(m); if (active) onSetSelectedAIProvider({ provider: cfg.providerId, variables: { model: m } }); }} />
               <Button size="sm" onClick={useIt} variant={active ? "secondary" : "default"}>
                 {active ? "Update model" : "Use as AI provider"}
               </Button>

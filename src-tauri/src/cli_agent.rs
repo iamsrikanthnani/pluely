@@ -6,7 +6,8 @@
 //! * Qoder (`qodercli`): one process per message (its stream-json input schema is undocumented), with
 //!   defensive output parsing. Untested against a real install.
 //!
-//! Events: `cli_agent_chunk` {agent,text}, `cli_agent_complete` {agent}, `cli_agent_metrics`.
+//! Events (all carry `request_id` so concurrent/cancelled requests never mix):
+//! `cli_agent_chunk` {agent,request_id,text}, `cli_agent_complete` {agent,request_id}, `cli_agent_metrics`.
 
 use base64::{engine::general_purpose, Engine as _};
 use once_cell::sync::Lazy;
@@ -14,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
@@ -204,18 +206,22 @@ struct Live {
 
 // Three warm processes at most: Claude (text, no tools = fastest), Qoder (text), and Claude with the
 // Read tool, started lazily the first time a screenshot is sent.
-static SLOTS: Lazy<[Mutex<Option<Live>>; 3]> = Lazy::new(|| [Mutex::new(None), Mutex::new(None), Mutex::new(None)]);
-fn slot(a: Agent, vision: bool) -> &'static Mutex<Option<Live>> {
-    &SLOTS[match (a, vision) {
+type Slot = Arc<Mutex<Option<Live>>>;
+static SLOTS: Lazy<[Slot; 3]> = Lazy::new(|| {
+    [Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None))]
+});
+fn slot(a: Agent, vision: bool) -> Slot {
+    SLOTS[match (a, vision) {
         (Agent::Claude, false) => 0,
         (Agent::Qoder, _) => 1,
         (Agent::Claude, true) => 2,
     }]
+    .clone()
 }
 fn label(a: Agent) -> &'static str {
     if a == Agent::Claude { "Claude" } else { "Qoder" }
 }
-static CANCEL: Lazy<StdMutex<Option<oneshot::Sender<()>>>> = Lazy::new(|| StdMutex::new(None));
+static CANCELS: Lazy<StdMutex<HashMap<String, oneshot::Sender<()>>>> = Lazy::new(|| StdMutex::new(HashMap::new()));
 const IDLE_KILL: Duration = Duration::from_secs(15 * 60);
 const MAX_TURNS: usize = 60;
 
@@ -227,8 +233,10 @@ fn spawn_agent(agent: Agent, bin: &Path, model: &str, system_prompt: &str, safe_
         "--include-partial-messages".into(), "--no-session-persistence".into(),
     ];
     if agent == Agent::Claude && vision {
-        // Claude may Read screenshots we drop in its (otherwise empty) working dir.
-        args.extend(["--verbose".into(), "--tools".into(), "Read".into(), "--allowedTools".into(), "Read".into()]);
+        // Read is available but NOT pre-approved: the CLI allows it only inside its working dir (our
+        // screenshot folder) and denies anything else (verified), so screenshot content cannot make
+        // it read your files.
+        args.extend(["--verbose".into(), "--tools".into(), "Read".into()]);
     } else if agent == Agent::Claude {
         // Plain assistant, no tools: ~100 ms faster first word (fewer prompt tokens to process).
         args.extend(["--verbose".into(), "--tools".into(), "".into()]);
@@ -302,7 +310,8 @@ async fn start_agent(agent: Agent, bin: &Path, model: &str, system_prompt: &str,
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
-            let mut g = slot(agent, vision).lock().await;
+            let sl = slot(agent, vision);
+            let mut g = sl.lock().await;
             match g.as_mut() {
                 None => break,
                 Some(l) if l.last_used.elapsed() > IDLE_KILL => {
@@ -327,9 +336,13 @@ fn alive(l: &mut Live) -> bool {
 pub async fn cli_agent_warm(agent: String, model: Option<String>, system_prompt: Option<String>, cli_path: Option<String>) -> Result<(), String> {
     let a = Agent::parse(&agent)?;
     let model = model.unwrap_or_default();
-    let mut g = slot(a, false).lock().await;
+    let sp = system_prompt.unwrap_or_else(|| "You are a helpful assistant.".into());
+    let s = slot(a, false);
+    let mut g = s.lock().await;
     if let Some(l) = g.as_mut() {
-        if alive(l) && l.model == model {
+        // Already warm with the same model and prompt: nothing to do. Prompt changes are applied by
+        // respawning now, while idle, so real requests never pay for it.
+        if alive(l) && l.model == model && (l.system_prompt.trim() == sp.trim() || !l.transcript.is_empty()) {
             return Ok(());
         }
     }
@@ -337,7 +350,7 @@ pub async fn cli_agent_warm(agent: String, model: Option<String>, system_prompt:
         let _ = std::fs::remove_dir_all(&old.dir);
     }
     let bin = resolve_bin(a, cli_path).await?;
-    *g = Some(start_agent(a, &bin, &model, &system_prompt.unwrap_or_else(|| "You are a helpful assistant.".into()), false).await?);
+    *g = Some(start_agent(a, &bin, &model, &sp, false).await?);
     Ok(())
 }
 
@@ -345,24 +358,77 @@ pub async fn cli_agent_warm(agent: String, model: Option<String>, system_prompt:
 pub async fn cli_agent_stop(agent: String) -> Result<(), String> {
     let a = Agent::parse(&agent)?;
     for vision in [false, true] {
-        if let Some(l) = slot(a, vision).lock().await.take() {
+        let sl = slot(a, vision);
+        let taken = sl.lock().await.take();
+        if let Some(l) = taken {
             let _ = std::fs::remove_dir_all(&l.dir);
         }
     }
     Ok(())
 }
 
+/// Cancel one request (by id) or, with no id, every running request.
 #[tauri::command]
-pub fn cli_agent_cancel() {
-    if let Ok(mut g) = CANCEL.lock() {
-        if let Some(tx) = g.take() {
-            let _ = tx.send(());
+pub fn cli_agent_cancel(request_id: Option<String>) {
+    if let Ok(mut g) = CANCELS.lock() {
+        match request_id {
+            Some(id) => {
+                if let Some(tx) = g.remove(&id) {
+                    let _ = tx.send(());
+                }
+            }
+            None => {
+                for (_, tx) in g.drain() {
+                    let _ = tx.send(());
+                }
+            }
         }
     }
 }
 
-fn emit_chunk(app: &AppHandle, agent: Agent, text: &str) {
-    let _ = app.emit("cli_agent_chunk", serde_json::json!({ "agent": agent.name(), "text": text }));
+fn emit_chunk(app: &AppHandle, agent: Agent, rid: &str, text: &str) {
+    let _ = app.emit("cli_agent_chunk", serde_json::json!({ "agent": agent.name(), "request_id": rid, "text": text }));
+}
+
+/// Stop a cancelled turn without losing the warm process: send the CLI's `interrupt` control
+/// request (the turn ends in ~30 ms, verified) and swallow what is left in the background. Killing
+/// the process instead would make the next reply pay a 3-30 s cold start.
+fn drain_in_background(mut g: tokio::sync::OwnedMutexGuard<Option<Live>>, user_message: String) {
+    tokio::spawn(async move {
+        if let Some(live) = g.as_mut() {
+            let ctl = serde_json::json!({
+                "type": "control_request",
+                "request_id": format!("interrupt-{}", uuid::Uuid::new_v4().simple()),
+                "request": { "subtype": "interrupt" }
+            });
+            let _ = live.stdin.write_all(format!("{ctl}\n").as_bytes()).await;
+            let _ = live.stdin.flush().await;
+        }
+        let mut text = String::new();
+        let ok = loop {
+            let Some(live) = g.as_mut() else { break false };
+            match tokio::time::timeout(Duration::from_secs(60), live.rx.recv()).await {
+                Ok(Some(line)) => {
+                    let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                    if let Some(t) = text_delta(&v) {
+                        text.push_str(t);
+                    } else if v["type"] == "result" {
+                        break true;
+                    }
+                }
+                _ => break false, // stuck or exited: drop it below
+            }
+        };
+        if ok {
+            if let Some(live) = g.as_mut() {
+                live.transcript.push(("user".into(), user_message));
+                live.transcript.push(("assistant".into(), text));
+                live.last_used = Instant::now();
+            }
+        } else if let Some(l) = g.take() {
+            let _ = std::fs::remove_dir_all(&l.dir);
+        }
+    });
 }
 
 fn text_delta(v: &Value) -> Option<&str> {
@@ -375,6 +441,7 @@ fn text_delta(v: &Value) -> Option<&str> {
 async fn persistent_request(
     agent: Agent,
     app: &AppHandle,
+    rid: &str,
     user_message: String,
     system_prompt: String,
     history: Vec<HistoryMsg>,
@@ -386,7 +453,7 @@ async fn persistent_request(
     let t_req = Instant::now();
     // Screenshots need the Read tool, which lives in its own (lazily started) warm process.
     let vision = agent == Agent::Claude && !images.is_empty();
-    let mut g = slot(agent, vision).lock().await;
+    let mut g = slot(agent, vision).lock_owned().await;
 
     let mut reused = true;
     let need_new = match g.as_mut() {
@@ -441,12 +508,11 @@ async fn persistent_request(
     let mut full = String::new();
     let mut ttft: Option<u64> = None;
     let mut error: Option<String> = None;
-    let mut finished = false;
     loop {
         tokio::select! {
             _ = &mut *cancel_rx => {
-                // A running turn cannot be interrupted over stdin: drop the process (next call restarts it).
-                if let Some(l) = g.take() { let _ = std::fs::remove_dir_all(&l.dir); }
+                // Keep the warm process: let this turn finish quietly in the background.
+                drain_in_background(g, user_message);
                 return Ok(());
             }
             line = tokio::time::timeout(Duration::from_secs(180), live.rx.recv()) => {
@@ -459,7 +525,7 @@ async fn persistent_request(
                 if let Some(t) = text_delta(&v) {
                     if ttft.is_none() { ttft = Some(t_sent.elapsed().as_millis() as u64); }
                     full.push_str(t);
-                    emit_chunk(app, agent, t);
+                    emit_chunk(app, agent, rid, t);
                 } else if v["type"] == "result" {
                     if v["is_error"].as_bool().unwrap_or(false) || v["subtype"].as_str().map(|s| s != "success").unwrap_or(false) {
                         error = Some(v["result"].as_str().map(|s| s.to_string())
@@ -469,16 +535,14 @@ async fn persistent_request(
                         if let Some(r) = v["result"].as_str() {
                             full.push_str(r);
                             ttft = Some(t_sent.elapsed().as_millis() as u64);
-                            emit_chunk(app, agent, r);
+                            emit_chunk(app, agent, rid, r);
                         }
                     }
-                    finished = true;
                     break;
                 }
             }
         }
     }
-    let _ = finished;
     live.last_used = Instant::now();
     if error.is_none() {
         live.transcript.push(("user".into(), user_message.clone()));
@@ -498,6 +562,7 @@ async fn persistent_request(
 
 async fn qoder_request(
     app: &AppHandle,
+    rid: &str,
     user_message: String,
     system_prompt: String,
     history: Vec<HistoryMsg>,
@@ -534,7 +599,9 @@ async fn qoder_request(
         if image_paths.is_empty() {
             a.extend(["--tools".into(), "".into()]);
         } else {
-            a.extend(["--allowed-tools".into(), "Read".into()]);
+            // Read-only tools; reading is confined to the working dir (the screenshot folder) by the
+            // CLI's default permissions. Nothing is pre-approved.
+            a.extend(["--tools".into(), "Read".into()]);
         }
         variants.push(a);
     }
@@ -572,7 +639,7 @@ async fn qoder_request(
                                 streamed = true;
                                 if ttft.is_none() { ttft = Some(t_sent.elapsed().as_millis() as u64); }
                                 full.push_str(t);
-                                emit_chunk(app, Agent::Qoder, t);
+                                emit_chunk(app, Agent::Qoder, rid, t);
                             } else if v["type"] == "assistant" && !streamed {
                                 // non-partial assistant message: text blocks
                                 if let Some(arr) = v["message"]["content"].as_array() {
@@ -596,7 +663,7 @@ async fn qoder_request(
         if !streamed {
             if let Some(t) = final_text.or_else(|| if raw_text.trim().is_empty() { None } else { Some(raw_text.trim().to_string()) }) {
                 ttft = Some(t_sent.elapsed().as_millis() as u64);
-                emit_chunk(app, Agent::Qoder, &t);
+                emit_chunk(app, Agent::Qoder, rid, &t);
                 full = t;
             }
         }
@@ -632,23 +699,54 @@ pub async fn cli_agent_stream(
     images_base64: Option<Vec<String>>,
     model: Option<String>,
     cli_path: Option<String>,
+    request_id: Option<String>,
 ) -> Result<(), String> {
     let a = Agent::parse(&agent)?;
+    let rid = request_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let (tx, mut rx) = oneshot::channel::<()>();
-    *CANCEL.lock().map_err(|_| "poisoned".to_string())? = Some(tx);
+    CANCELS.lock().map_err(|_| "poisoned".to_string())?.insert(rid.clone(), tx);
     let (sp, hist, imgs, model) = (system_prompt.unwrap_or_default(), history.unwrap_or_default(), images_base64.unwrap_or_default(), model.unwrap_or_default());
     let res = match a {
-        Agent::Claude => persistent_request(Agent::Claude, &app, user_message, sp, hist, imgs, model, cli_path, &mut rx).await,
+        Agent::Claude => persistent_request(Agent::Claude, &app, &rid, user_message, sp, hist, imgs, model, cli_path, &mut rx).await,
         // Qoder: warm persistent session for text; one-shot (with the Read tool) when screenshots are attached.
-        Agent::Qoder if imgs.is_empty() => persistent_request(Agent::Qoder, &app, user_message, sp, hist, imgs, model, cli_path, &mut rx).await,
-        Agent::Qoder => qoder_request(&app, user_message, sp, hist, imgs, model, cli_path, &mut rx).await,
+        Agent::Qoder if imgs.is_empty() => persistent_request(Agent::Qoder, &app, &rid, user_message, sp, hist, imgs, model, cli_path, &mut rx).await,
+        Agent::Qoder => qoder_request(&app, &rid, user_message, sp, hist, imgs, model, cli_path, &mut rx).await,
     };
-    *CANCEL.lock().map_err(|_| "poisoned".to_string())? = None;
-    let _ = app.emit("cli_agent_complete", serde_json::json!({ "agent": a.name() }));
+    CANCELS.lock().map_err(|_| "poisoned".to_string())?.remove(&rid);
+    let _ = app.emit("cli_agent_complete", serde_json::json!({ "agent": a.name(), "request_id": rid }));
     res
 }
 
 // ---------- status & models (Dev space) ----------
+
+#[derive(Serialize)]
+pub struct AgentState {
+    /// "cold" (no process), "warming" (started < 8 s ago, never answered), "ready", or "busy"
+    state: &'static str,
+    model: Option<String>,
+    uptime_s: u64,
+    idle_s: u64,
+}
+
+/// Cheap, non-blocking status of the warm text process (for a live badge in the UI).
+#[tauri::command]
+pub fn cli_agent_state(agent: String) -> Result<AgentState, String> {
+    let a = Agent::parse(&agent)?;
+    let s = slot(a, false);
+    let Ok(mut g) = s.try_lock() else {
+        return Ok(AgentState { state: "busy", model: None, uptime_s: 0, idle_s: 0 });
+    };
+    let running = g.as_mut().map(alive).unwrap_or(false);
+    Ok(match g.as_ref() {
+        Some(l) if running => AgentState {
+            state: if l.transcript.is_empty() && l.spawned.elapsed() < Duration::from_secs(8) { "warming" } else { "ready" },
+            model: Some(l.model.clone()),
+            uptime_s: l.spawned.elapsed().as_secs(),
+            idle_s: l.last_used.elapsed().as_secs(),
+        },
+        _ => AgentState { state: "cold", model: None, uptime_s: 0, idle_s: 0 },
+    })
+}
 
 #[derive(Serialize)]
 pub struct AgentStatus {

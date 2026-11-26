@@ -7,6 +7,7 @@ import {
 import { getPlatform, safeLocalStorage } from "@/lib";
 import { getShortcutsConfig } from "@/lib/storage";
 import { cliAgentForProvider, modelVar, warmCliAgent } from "@/lib/functions/cli-agent.function";
+import { buildEnhancedSystemPrompt } from "@/lib/functions/ai-response.function";
 import {
   getCustomizableState,
   setCustomizableState,
@@ -159,9 +160,10 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
   useEffect(() => {
     const agent = cliAgentForProvider(selectedAIProvider.provider);
     if (agent) {
-      warmCliAgent(agent, modelVar(selectedAIProvider.variables));
+      // Warm with the exact system prompt requests will send, so the first reply needs no extra setup.
+      warmCliAgent(agent, modelVar(selectedAIProvider.variables), buildEnhancedSystemPrompt(systemPrompt || undefined));
     }
-  }, [selectedAIProvider.provider, selectedAIProvider.variables?.model, selectedAIProvider.variables?.MODEL]);
+  }, [selectedAIProvider.provider, selectedAIProvider.variables?.model, selectedAIProvider.variables?.MODEL, systemPrompt]);
 
   useEffect(() => {
     const syncLicenseState = async () => {

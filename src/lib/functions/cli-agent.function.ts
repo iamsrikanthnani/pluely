@@ -43,6 +43,14 @@ export const startCliMetricsListener = () => {
 };
 startCliMetricsListener();
 
+export interface CliState {
+  state: "cold" | "warming" | "ready" | "busy";
+  model: string | null;
+  uptime_s: number;
+  idle_s: number;
+}
+export const getCliState = (agent: CliAgentName) => invoke<CliState>("cli_agent_state", { agent });
+
 export interface CliStatus {
   installed: boolean;
   path: string | null;
@@ -93,18 +101,22 @@ export async function* fetchCliAgentResponse(params: {
     wake = null;
   };
 
-  const unChunk = await listen<{ agent: string; text: string }>("cli_agent_chunk", (e) => {
-    if (e.payload.agent !== agent) return;
+  // Every event carries this id, so a cancelled or parallel request can never leak into this one.
+  const requestId = crypto.randomUUID();
+  const unChunk = await listen<{ request_id: string; text: string }>("cli_agent_chunk", (e) => {
+    if (e.payload.request_id !== requestId) return;
     queue.push(e.payload.text);
     notify();
   });
-  const unDone = await listen<{ agent: string }>("cli_agent_complete", (e) => {
-    if (e.payload.agent !== agent) return;
+  const unDone = await listen<{ request_id: string }>("cli_agent_complete", (e) => {
+    if (e.payload.request_id !== requestId) return;
     done = true;
     notify();
   });
   const onAbort = () => {
-    invoke("cli_agent_cancel").catch(() => {});
+    invoke("cli_agent_cancel", { requestId }).catch(() => {});
+    done = true;
+    notify();
   };
   signal?.addEventListener("abort", onAbort);
 
@@ -125,6 +137,7 @@ export async function* fetchCliAgentResponse(params: {
     imagesBase64: imagesBase64.length ? imagesBase64 : null,
     model: vars.MODEL || null,
     cliPath: vars.CLI_PATH || null,
+    requestId,
   }).catch((e) => {
     failure = typeof e === "string" ? e : e instanceof Error ? e.message : String(e);
     done = true;

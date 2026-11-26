@@ -12,7 +12,7 @@ import { cliAgentForProvider, fetchCliAgentResponse } from "./cli-agent.function
 import { getResponseSettings, RESPONSE_LENGTHS, LANGUAGES } from "@/lib";
 import { MARKDOWN_FORMATTING_INSTRUCTIONS } from "@/config/constants";
 
-function buildEnhancedSystemPrompt(baseSystemPrompt?: string): string {
+export function buildEnhancedSystemPrompt(baseSystemPrompt?: string): string {
   const responseSettings = getResponseSettings();
   const prompts: string[] = [];
 

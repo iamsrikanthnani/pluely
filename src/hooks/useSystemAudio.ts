@@ -4,7 +4,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useApp } from "@/contexts";
 import { fetchSTT, fetchAIResponse } from "@/lib/functions";
-import { LOCAL_PARAKEET_ID } from "@/lib/functions/local-stt.function";
+import { LOCAL_MODELS_ID, LOCAL_PARAKEET_ID } from "@/lib/functions/local-stt.function";
+import { cliAgentForProvider, modelVar, warmCliAgent } from "@/lib/functions/cli-agent.function";
+import { buildEnhancedSystemPrompt } from "@/lib/functions/ai-response.function";
+import { subscribe } from "@/lib/tauri-events";
 import {
   DEFAULT_QUICK_ACTIONS,
   DEFAULT_SYSTEM_PROMPT,
@@ -162,25 +165,62 @@ export function useSystemAudio() {
   // Per-reply timing shown in the window: speech-to-text, first word of the answer, whole answer.
   const [latency, setLatency] = useState<{ stt_ms: number | null; first_ms: number | null; total_ms: number } | null>(null);
   const sttMsRef = useRef<number | null>(null);
-  const localStreamRef = useRef(false);
+  // Which live engine runs for the current capture: ONNX Parakeet, a streaming catalog model, or none.
+  const liveKindRef = useRef<"parakeet" | "catalog" | null>(null);
   const isLocalParakeet = selectedSttProvider.provider === LOCAL_PARAKEET_ID;
 
+  /** Start live STT when the selected speech provider can stream; otherwise stay in one-shot mode. */
+  const startLive = useCallback(async () => {
+    liveKindRef.current = null;
+    setLiveTranscript("");
+    try {
+      if (isLocalParakeet) {
+        const status = await invoke<{ downloaded: boolean }>("local_parakeet_model_status");
+        if (status.downloaded) {
+          await invoke("local_parakeet_stream_start");
+          liveKindRef.current = "parakeet";
+        }
+        // Not downloaded: the one-shot path triggers the download and reports progress.
+      } else if (selectedSttProvider.provider === LOCAL_MODELS_ID) {
+        const v = selectedSttProvider.variables ?? {};
+        const [id, quant] = (v.MODEL ?? v.model ?? "").split("|");
+        if (id && quant) {
+          await invoke("stt_catalog_stream_start", { id, quant });
+          liveKindRef.current = "catalog";
+        }
+      }
+    } catch {
+      // Model cannot stream (or is not downloaded): per-utterance one-shot transcription.
+      liveKindRef.current = null;
+    }
+  }, [isLocalParakeet, selectedSttProvider]);
+
+  const stopLive = useCallback(async () => {
+    const kind = liveKindRef.current;
+    liveKindRef.current = null;
+    if (kind === "parakeet") await invoke("local_parakeet_stream_stop", { labelSpeakers: false }).catch(() => {});
+    if (kind === "catalog") await invoke("stt_catalog_stream_stop").catch(() => {});
+  }, []);
+
+  /** Warm the CLI brain with the exact prompt system-audio replies will use (no-op for HTTP providers). */
+  const warmBrain = useCallback(() => {
+    const agent = cliAgentForProvider(selectedAIProvider.provider);
+    if (!agent) return;
+    const prompt = useSystemPrompt ? systemPrompt || DEFAULT_SYSTEM_PROMPT : contextContent || DEFAULT_SYSTEM_PROMPT;
+    warmCliAgent(agent, modelVar(selectedAIProvider.variables), buildEnhancedSystemPrompt(prompt));
+  }, [selectedAIProvider, useSystemPrompt, systemPrompt, contextContent]);
+
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    let unlistenErr: (() => void) | undefined;
-    (async () => {
-      unlisten = await listen("stt-partial", (event) => {
-        const deltas = event.payload as { speaker: number; text: string }[];
-        setLiveTranscript((prev) => prev + deltas.map((d) => d.text).join(""));
-      });
-      unlistenErr = await listen("stt-error", (event) => {
-        setError(`Live transcription: ${event.payload as string}`);
-      });
-    })();
-    return () => {
-      unlisten?.();
-      unlistenErr?.();
-    };
+    const offs = [
+      // ONNX Parakeet: per-speaker text deltas
+      subscribe<{ speaker: number; text: string }[]>("stt-partial", (e) =>
+        setLiveTranscript((prev) => prev + e.payload.map((d) => d.text).join(""))
+      ),
+      // catalog streaming models: full flicker-free snapshot
+      subscribe<{ text: string }>("stt-live", (e) => setLiveTranscript(e.payload.text)),
+      subscribe<string>("stt-error", (e) => setError(`Live transcription: ${e.payload}`)),
+    ];
+    return () => offs.forEach((off) => off());
   }, []);
 
   // Handle continuous recording progress events AND error events
@@ -246,6 +286,9 @@ export function useSystemAudio() {
   // Handle single speech detection event (both VAD and continuous modes)
   useEffect(() => {
     let speechUnlisten: (() => void) | undefined;
+    // listen() resolves asynchronously; if this effect is cleaned up first, drop the late listener
+    // instead of leaking it (a leaked one would transcribe and answer every utterance twice).
+    let disposed = false;
 
     const setupEventListener = async () => {
       try {
@@ -281,7 +324,9 @@ export function useSystemAudio() {
 
             const tStt = performance.now();
             // Add timeout wrapper for STT request (30 seconds)
-            const sttPromise = localStreamRef.current
+            const sttPromise = liveKindRef.current === "catalog"
+              ? invoke<string>("stt_catalog_stream_flush")
+              : liveKindRef.current === "parakeet"
               ? invoke<string>("local_parakeet_stream_flush", {
                   labelSpeakers:
                     selectedSttProvider.variables?.SPEAKER_LABELS === "true",
@@ -338,6 +383,7 @@ export function useSystemAudio() {
             setIsProcessing(false);
           }
         });
+        if (disposed) speechUnlisten?.();
       } catch (err) {
         setError("Failed to setup speech listener");
       }
@@ -346,6 +392,7 @@ export function useSystemAudio() {
     setupEventListener();
 
     return () => {
+      disposed = true;
       if (speechUnlisten) speechUnlisten();
     };
   }, [
@@ -473,18 +520,9 @@ export function useSystemAudio() {
           ? selectedAudioDevices.output.id
           : null;
 
-      // Live streaming STT for this recording (local Parakeet): text appears while recording
-      localStreamRef.current = false;
-      setLiveTranscript("");
-      if (isLocalParakeet) {
-        const status = await invoke<{ downloaded: boolean }>(
-          "local_parakeet_model_status"
-        );
-        if (status.downloaded) {
-          await invoke("local_parakeet_stream_start");
-          localStreamRef.current = true;
-        }
-      }
+      // Live text while recording (streaming-capable local models) and a warm brain for the reply
+      warmBrain();
+      await startLive();
 
       // Start a new continuous recording session
       await invoke<string>("start_system_audio_capture", {
@@ -495,7 +533,7 @@ export function useSystemAudio() {
       console.error("Failed to start continuous recording:", err);
       setError(`Failed to start recording: ${err}`);
     }
-  }, [vadConfig, selectedAudioDevices.output.id, isLocalParakeet]);
+  }, [vadConfig, selectedAudioDevices.output.id, startLive, warmBrain]);
 
   // Ignore current recording (stop without transcription)
   const ignoreContinuousRecording = useCallback(async () => {
@@ -645,19 +683,9 @@ export function useSystemAudio() {
           ? selectedAudioDevices.output.id
           : null;
 
-      // Start live streaming STT before audio flows (loads the model; may take a few seconds)
-      localStreamRef.current = false;
-      setLiveTranscript("");
-      if (isLocalParakeet) {
-        const status = await invoke<{ downloaded: boolean }>(
-          "local_parakeet_model_status"
-        );
-        if (status.downloaded) {
-          await invoke("local_parakeet_stream_start");
-          localStreamRef.current = true;
-        }
-        // Not downloaded: the one-shot path triggers the download and reports progress.
-      }
+      // Start live STT before audio flows (loads the model) and warm the brain for the reply
+      warmBrain();
+      await startLive();
 
       // Start capture with VAD config
       await invoke<string>("start_system_audio_capture", {
@@ -669,7 +697,7 @@ export function useSystemAudio() {
       setError(errorMessage);
       setIsPopoverOpen(true);
     }
-  }, [vadConfig, selectedAudioDevices.output.id, isLocalParakeet]);
+  }, [vadConfig, selectedAudioDevices.output.id, startLive, warmBrain]);
 
   const stopCapture = useCallback(async () => {
     try {
@@ -681,12 +709,7 @@ export function useSystemAudio() {
 
       // Stop the audio capture
       await invoke<string>("stop_system_audio_capture");
-      if (localStreamRef.current) {
-        localStreamRef.current = false;
-        await invoke("local_parakeet_stream_stop", { labelSpeakers: false }).catch(
-          () => {}
-        );
-      }
+      await stopLive();
       setLiveTranscript("");
 
       // Reset ALL states
@@ -787,14 +810,9 @@ export function useSystemAudio() {
         abortControllerRef.current.abort();
       }
       invoke("stop_system_audio_capture").catch(() => {});
-      if (localStreamRef.current) {
-        localStreamRef.current = false;
-        invoke("local_parakeet_stream_stop", { labelSpeakers: false }).catch(
-          () => {}
-        );
-      }
+      stopLive();
     };
-  }, []);
+  }, [stopLive]);
 
   // Debounced save to prevent race conditions and improve performance
   useEffect(() => {

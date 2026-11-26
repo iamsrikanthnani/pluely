@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { PageLayout } from "@/layouts";
-import { Button, Input, Badge } from "@/components";
+import { Button, Input, Badge, Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components";
 import {
   DownloadIcon,
   Trash2Icon,
@@ -123,20 +123,23 @@ const ModelCard = ({
           </div>
         </div>
 
-        <select
-          value={q.quant}
-          onChange={(e) => setQuant(e.target.value)}
-          disabled={busy}
-          className="h-8 rounded-md border bg-background px-2 text-xs"
-          title="Quantization: smaller is faster and lighter, larger is more accurate"
-        >
-          {model.quants.map((x) => (
-            <option key={x.quant} value={x.quant}>
-              {x.quant} · {fmtSize(x.size)}
-              {x.downloaded ? " ✓" : ""}
-            </option>
-          ))}
-        </select>
+        <Select value={q.quant} onValueChange={setQuant} disabled={busy}>
+          <SelectTrigger
+            size="sm"
+            className="h-8 w-44 shrink-0 text-xs"
+            title="Quantization: smaller is faster and lighter, larger is more accurate"
+          >
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {model.quants.map((x) => (
+              <SelectItem key={x.quant} value={x.quant} className="text-xs">
+                {x.quant} · {fmtSize(x.size)}
+                {x.downloaded ? " ✓" : ""}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
       </div>
 
       {busy && (
@@ -285,16 +288,28 @@ const SttModels = () => {
         </div>
         <div className="flex items-center gap-2 text-xs text-muted-foreground">
           <span>Sort by</span>
-          <select
-            value={sort}
-            onChange={(e) => setSort(e.target.value as Sort)}
-            className="h-7 rounded-md border bg-background px-2 text-xs text-foreground"
-          >
-            <option value="default">Recommended</option>
-            <option value="accuracy">Accuracy (best first)</option>
-            <option value="speed">Speed (fastest first)</option>
-            <option value="size">Size (smallest first)</option>
-          </select>
+          <Select value={sort} onValueChange={(v) => setSort(v as Sort)}>
+            <SelectTrigger size="sm" className="h-7 w-48 text-xs">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="default" className="text-xs">Recommended</SelectItem>
+              <SelectItem value="accuracy" className="text-xs">Accuracy (best first)</SelectItem>
+              <SelectItem value="speed" className="text-xs">Speed (fastest first)</SelectItem>
+              <SelectItem value="size" className="text-xs">Size (smallest first)</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
+        <div className="rounded-md border bg-muted/30 p-3 text-[11px] leading-relaxed text-muted-foreground">
+          <p>
+            <span className="font-medium text-foreground">Fastest replies:</span> Parakeet TDT-CTC 110M (English,
+            135 MB) transcribes a finished sentence in about 0.1 s on Apple Silicon.
+          </p>
+          <p>
+            <span className="font-medium text-foreground">Words on screen while you speak:</span> any model marked
+            Streaming (e.g. Moonshine Streaming, Parakeet Unified). Streaming shows live text but finalizing a
+            sentence takes 0.3-1.4 s, so it is not faster overall.
+          </p>
         </div>
         {!usingLocal && downloadedCount > 0 && (
           <p className="text-xs text-muted-foreground">

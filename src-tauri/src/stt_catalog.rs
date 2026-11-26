@@ -441,3 +441,187 @@ pub async fn stt_catalog_transcribe(
     .await
     .map_err(|e| e.to_string())?
 }
+
+// ---------- live streaming (streaming-capable catalog models) ----------
+//
+// A dedicated worker thread owns the Session and its Stream (a Stream borrows its Session, so the
+// pair cannot live in a static). The capture loop pushes audio via `tap_audio`; the UI receives
+// `stt-live` {text} snapshots (committed + tentative, flicker-free) and calls
+// `stt_catalog_stream_flush` at end of speech to get the final utterance text.
+
+use std::sync::mpsc as std_mpsc;
+use transcribe_cpp::{CommitPolicy, StreamOptions};
+
+enum LiveCmd {
+    Audio(Vec<f32>, u32),
+    Flush(std_mpsc::Sender<Result<String, String>>),
+    Stop,
+}
+
+static LIVE_TX: Lazy<Mutex<Option<std_mpsc::Sender<LiveCmd>>>> = Lazy::new(|| Mutex::new(None));
+static LIVE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Called by the capture loop for every audio hop; a cheap no-op unless a live stream is running.
+pub fn tap_audio(mono: &[f32], sample_rate: u32) {
+    if !LIVE_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(g) = LIVE_TX.lock() {
+        if let Some(tx) = g.as_ref() {
+            let _ = tx.send(LiveCmd::Audio(mono.to_vec(), sample_rate));
+        }
+    }
+}
+
+/// Streaming linear resampler to 16 kHz that carries its phase across calls.
+struct Resampler {
+    pos: f64,
+    last: f32,
+}
+impl Resampler {
+    fn push(&mut self, input: &[f32], sr: u32) -> Vec<f32> {
+        if sr == 16000 {
+            return input.to_vec();
+        }
+        let ratio = sr as f64 / 16000.0;
+        let mut out = Vec::with_capacity((input.len() as f64 / ratio) as usize + 1);
+        while self.pos < input.len() as f64 {
+            let i = self.pos as usize;
+            let a = if i == 0 { self.last } else { input[i - 1] };
+            let b = input[i];
+            out.push(a + (b - a) * (self.pos - i as f64) as f32);
+            self.pos += ratio;
+        }
+        self.pos -= input.len() as f64;
+        if let Some(l) = input.last() {
+            self.last = *l;
+        }
+        out
+    }
+}
+
+fn stop_live() {
+    LIVE_ACTIVE.store(false, Ordering::Relaxed);
+    if let Ok(mut g) = LIVE_TX.lock() {
+        if let Some(tx) = g.take() {
+            let _ = tx.send(LiveCmd::Stop);
+        }
+    }
+}
+
+/// Start live transcription with a streaming-capable catalog model. Errors (without side effects)
+/// if the model cannot stream; callers then fall back to one-shot transcription per utterance.
+#[tauri::command]
+pub async fn stt_catalog_stream_start(app: AppHandle, id: String, quant: String) -> Result<(), String> {
+    let app2 = app.clone();
+    let model = tokio::task::spawn_blocking(move || load_model(&app2, &id, &quant))
+        .await
+        .map_err(|e| e.to_string())??;
+    let caps = model.capabilities().map_err(|e| e.to_string())?;
+    if !caps.supports_streaming {
+        return Err("This model does not support live streaming.".into());
+    }
+    stop_live();
+
+    let (tx, rx) = std_mpsc::channel::<LiveCmd>();
+    let (ready_tx, ready_rx) = std_mpsc::channel::<Result<(), String>>();
+    std::thread::spawn(move || {
+        let mut session = match model.session() {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = ready_tx.send(Err(e.to_string()));
+                return;
+            }
+        };
+        let opts = StreamOptions { commit_policy: CommitPolicy::Auto, ..Default::default() };
+        let mut first = true;
+        // One Stream per utterance: a flush finalizes it and the next audio starts a fresh one.
+        loop {
+            let mut stream = match session.stream(&RunOptions::default(), &opts) {
+                Ok(s) => s,
+                Err(e) => {
+                    if first {
+                        let _ = ready_tx.send(Err(e.to_string()));
+                    }
+                    return;
+                }
+            };
+            if first {
+                let _ = ready_tx.send(Ok(()));
+                first = false;
+            }
+            let mut rs = Resampler { pos: 0.0, last: 0.0 };
+            let mut shown = String::new();
+            let mut fed = false;
+            loop {
+                match rx.recv() {
+                    Ok(LiveCmd::Audio(samples, sr)) => {
+                        let pcm = rs.push(&samples, sr);
+                        if pcm.is_empty() {
+                            continue;
+                        }
+                        fed = true;
+                        match stream.feed(&pcm) {
+                            Ok(u) if u.committed_changed || u.tentative_changed => {
+                                let t = stream.text().display();
+                                if t != shown {
+                                    let _ = app.emit("stt-live", serde_json::json!({ "text": t.trim() }));
+                                    shown = t;
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                let _ = app.emit("stt-error", format!("Live transcription failed: {e}"));
+                            }
+                        }
+                    }
+                    Ok(LiveCmd::Flush(reply)) => {
+                        let text = if fed {
+                            // trailing silence lets the model commit the last words
+                            let _ = stream.feed(&vec![0.0f32; 8000]);
+                            match stream.finalize() {
+                                Ok(_) => Ok(stream.text().full.trim().to_string()),
+                                Err(e) => Err(format!("Live transcription failed: {e}")),
+                            }
+                        } else {
+                            Ok(String::new())
+                        };
+                        let _ = reply.send(text);
+                        let _ = app.emit("stt-live", serde_json::json!({ "text": "" }));
+                        break; // drop this stream; a new one starts for the next utterance
+                    }
+                    Ok(LiveCmd::Stop) | Err(_) => return,
+                }
+            }
+        }
+    });
+    ready_rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .map_err(|_| "Live stream did not start".to_string())??;
+    *LIVE_TX.lock().map_err(|_| "state poisoned".to_string())? = Some(tx);
+    LIVE_ACTIVE.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+/// End of speech: finalize the current utterance and return its text (the stream stays open).
+#[tauri::command]
+pub async fn stt_catalog_stream_flush() -> Result<String, String> {
+    let tx = LIVE_TX
+        .lock()
+        .map_err(|_| "state poisoned".to_string())?
+        .clone()
+        .ok_or("Live stream is not running")?;
+    tokio::task::spawn_blocking(move || {
+        let (rtx, rrx) = std_mpsc::channel();
+        tx.send(LiveCmd::Flush(rtx)).map_err(|_| "Live stream stopped".to_string())?;
+        rrx.recv_timeout(std::time::Duration::from_secs(20))
+            .map_err(|_| "Live transcription timed out".to_string())?
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn stt_catalog_stream_stop() {
+    stop_live();
+}
