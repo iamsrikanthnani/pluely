@@ -8,6 +8,7 @@ import { LOCAL_MODELS_ID, LOCAL_PARAKEET_ID } from "@/lib/functions/local-stt.fu
 import { cliAgentForProvider, modelVar, warmCliAgent } from "@/lib/functions/cli-agent.function";
 import { buildEnhancedSystemPrompt } from "@/lib/functions/ai-response.function";
 import { subscribe } from "@/lib/tauri-events";
+import { getLiveTextCatalog } from "@/lib/live-text-pref";
 import {
   DEFAULT_QUICK_ACTIONS,
   DEFAULT_SYSTEM_PROMPT,
@@ -184,7 +185,8 @@ export function useSystemAudio() {
       } else if (selectedSttProvider.provider === LOCAL_MODELS_ID) {
         const v = selectedSttProvider.variables ?? {};
         const [id, quant] = (v.MODEL ?? v.model ?? "").split("|");
-        if (id && quant) {
+        // Live text is opt-in: finalising a streamed sentence is slower than one-shot transcription.
+        if (id && quant && getLiveTextCatalog()) {
           await invoke("stt_catalog_stream_start", { id, quant });
           liveKindRef.current = "catalog";
         }

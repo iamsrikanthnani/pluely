@@ -347,9 +347,9 @@ pub async fn cli_agent_warm(agent: String, model: Option<String>, system_prompt:
     let s = slot(a, false);
     let mut g = s.lock().await;
     if let Some(l) = g.as_mut() {
-        // Already warm with the same model and prompt: nothing to do. Prompt changes are applied by
-        // respawning now, while idle, so real requests never pay for it.
-        if alive(l) && l.model == model && (l.system_prompt.trim() == sp.trim() || !l.transcript.is_empty()) {
+        // Already warm with this model: nothing to do. A different system prompt does NOT restart the
+        // process (a restart can cost 3-30 s); the first request applies it with a short note instead.
+        if alive(l) && l.model == model {
             return Ok(());
         }
     }
@@ -418,29 +418,60 @@ async fn clear_claude(live: &mut Live) -> bool {
     }
 }
 
-/// After a reply: once the process holds a full window of exchanges, reset its memory in the
-/// background (Claude: /clear; Qoder: fresh process). The next request then sends the last
-/// HISTORY_WINDOW exchanges as context, so the model never sees more than that and the reset never
-/// sits on the critical path.
+/// Messages the CLI process may hold before it is trimmed (10 exchanges); trimming rebuilds its
+/// memory from the last HISTORY_WINDOW exchanges. Between trims it only ever appends, so replies stay
+/// incremental (prompt-cached) instead of re-sending context every turn.
+const TRIM_AT: usize = HISTORY_WINDOW * 4;
+
+/// Feed `msgs` to a freshly cleared process as one "memorise this" turn and wait for it to finish.
+async fn prime(live: &mut Live, msgs: &[(String, String)]) -> bool {
+    let hist: Vec<HistoryMsg> = msgs.iter().map(|(r, c)| HistoryMsg { role: r.clone(), content: c.clone() }).collect();
+    let text = format!("{}\nThis is our conversation so far. Reply with just: ok", build_context(&hist));
+    let msg = serde_json::json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":text}]}});
+    if live.stdin.write_all(format!("{msg}\n").as_bytes()).await.is_err() || live.stdin.flush().await.is_err() {
+        return false;
+    }
+    loop {
+        match tokio::time::timeout(Duration::from_secs(60), live.rx.recv()).await {
+            Ok(Some(line)) => {
+                if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                    if v["type"] == "result" {
+                        return !v["is_error"].as_bool().unwrap_or(false);
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// After a reply: when the process holds TRIM_AT messages (or may hold context we could not clear),
+/// rebuild its memory from the last HISTORY_WINDOW exchanges in the background (Claude: /clear then
+/// re-prime; Qoder: fresh process then prime). Runs while you are listening/speaking, so the next
+/// request normally finds it already done and stays on the fast incremental path.
 fn compact_in_background(agent: Agent, mut g: tokio::sync::OwnedMutexGuard<Option<Live>>) {
     tokio::spawn(async move {
         let Some(live) = g.as_mut() else { return };
-        if live.transcript.len() < HISTORY_WINDOW * 2 && !live.needs_reset {
+        if live.transcript.len() < TRIM_AT && !live.needs_reset {
             return;
         }
-        if agent == Agent::Claude && !live.needs_reset {
-            if clear_claude(live).await {
-                live.transcript.clear();
-                return;
+        let keep: Vec<(String, String)> = live.transcript[live.transcript.len().saturating_sub(HISTORY_WINDOW * 2)..].to_vec();
+        if agent == Agent::Claude && !live.needs_reset && clear_claude(live).await {
+            live.transcript.clear();
+            if prime(live, &keep).await {
+                live.transcript = keep;
             }
+            return;
         }
-        // Qoder (or a failed clear): replace the process while idle.
+        // Qoder (or a failed clear): replace the process while idle, then prime it.
         let (bin, model, sp) = (live.bin.clone(), live.model.clone(), live.system_prompt.clone());
-        let vision = false;
         if let Some(old) = g.take() {
             let _ = std::fs::remove_dir_all(&old.dir);
         }
-        if let Ok(fresh) = start_agent(agent, &bin, &model, &sp, vision).await {
+        if let Ok(mut fresh) = start_agent(agent, &bin, &model, &sp, false).await {
+            if prime(&mut fresh, &keep).await {
+                fresh.transcript = keep;
+            }
             *g = Some(fresh);
         }
     });
@@ -530,9 +561,17 @@ async fn persistent_request(
     // Decide what the process already knows. Fast path: same conversation, send just the message.
     let mut prefix = String::new();
     let hist_pairs: Vec<(String, String)> = history.iter().map(|m| (m.role.clone(), m.content.clone())).collect();
-    let same_convo = hist_pairs.len() == live.transcript.len()
-        && hist_pairs.last().map(|l| l.1.trim()) == live.transcript.last().map(|l| l.1.trim());
-    if !same_convo {
+    // Same conversation = the app's window is the tail of what the process remembers (it sends the
+    // last few exchanges; the process may hold more). Compare roles and trimmed text.
+    let n = hist_pairs.len();
+    let tail_matches = n > 0
+        && live.transcript.len() >= n
+        && live.transcript[live.transcript.len() - n..]
+            .iter()
+            .zip(&hist_pairs)
+            .all(|(a, b)| a.0 == b.0 && a.1.trim() == b.1.trim());
+    let fresh_start = n == 0 && live.transcript.is_empty();
+    if !(tail_matches || fresh_start) {
         if !live.transcript.is_empty() {
             // New conversation or edited history: wipe what the process remembers.
             let cleared = agent == Agent::Claude && clear_claude(live).await;

@@ -1,5 +1,7 @@
+import { useState } from "react";
 import { CloudIcon, CpuIcon, MicVocalIcon } from "lucide-react";
-import { Badge } from "@/components";
+import { Badge, Switch } from "@/components";
+import { getLiveTextCatalog, setLiveTextCatalog } from "@/lib/live-text-pref";
 import { useApp } from "@/contexts";
 import { UseSettingsReturn } from "@/types";
 import { LOCAL_MODELS_ID, LOCAL_PARAKEET_ID } from "@/lib/functions/local-stt.function";
@@ -54,6 +56,7 @@ export const SpeechPanel = ({
     }
   };
 
+  const [liveText, setLiveText] = useState(getLiveTextCatalog());
   const noModelChosen = kind === "models" && !(selectedSttProvider.variables?.MODEL ?? selectedSttProvider.variables?.model);
 
   return (
@@ -94,6 +97,24 @@ export const SpeechPanel = ({
         </Badge>
       )}
 
+      {kind === "models" && (
+        <div className="flex items-start justify-between gap-4 rounded-xl border p-4">
+          <div className="space-y-0.5">
+            <p className="text-sm font-medium">Show live text while speaking</p>
+            <p className="text-xs text-muted-foreground">
+              Off is faster: the finished sentence is transcribed in about 0.1–0.3 s. On shows words as people
+              speak but adds 0.3–1.4 s before the answer starts. Only models marked Streaming can do this.
+            </p>
+          </div>
+          <Switch
+            checked={liveText}
+            onCheckedChange={(on) => {
+              setLiveText(on);
+              setLiveTextCatalog(on);
+            }}
+          />
+        </div>
+      )}
       {kind === "models" && <LocalModelsPanel state={models} />}
       {kind === "parakeet" && <ParakeetPanel />}
       {kind === "cloud" && <STTProviders {...settings} />}
