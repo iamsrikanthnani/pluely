@@ -34,8 +34,21 @@ struct CatalogCaps {
     language_detection: bool,
 }
 
+/// Headline benchmark: word error rate (FLEURS test) and real-time factor on Handy's reference
+/// machine (Ryzen 4750U; GPU when measured, else CPU).
+#[derive(Debug, Clone, Deserialize)]
+struct Bench {
+    lang: Option<String>,
+    wer: Option<f64>,
+    rtf: Option<f64>,
+    #[serde(default, rename = "rtfKind")]
+    rtf_kind: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct CatalogModel {
+    #[serde(default)]
+    bench: Option<Bench>,
     id: String,
     name: String,
     #[serde(default)]
@@ -153,6 +166,29 @@ pub struct ModelRow {
     default_quant: String,
     repository: String,
     quants: Vec<QuantRow>,
+    /// 0-100, same formulas as Handy: 100*exp(-WER/15); 0 when never benchmarked.
+    accuracy_score: u32,
+    /// 0-100, same formulas as Handy: 100*(1-exp(-rtf/8)); 10 when never benchmarked.
+    speed_score: u32,
+    /// Raw benchmark values behind the scores (None when not benchmarked).
+    wer: Option<f64>,
+    wer_language: Option<String>,
+    rtf: Option<f64>,
+    rtf_kind: Option<String>,
+}
+
+fn accuracy_score(b: &Option<Bench>) -> u32 {
+    match b.as_ref().and_then(|b| b.wer) {
+        Some(wer) => (100.0 * (-wer / 15.0).exp()).round() as u32,
+        None => 0,
+    }
+}
+
+fn speed_score(b: &Option<Bench>) -> u32 {
+    match b.as_ref().and_then(|b| b.rtf) {
+        Some(rtf) if rtf > 0.0 => (100.0 * (1.0 - (-rtf / 8.0).exp())).round() as u32,
+        _ => 10,
+    }
 }
 
 #[tauri::command]
@@ -190,6 +226,12 @@ pub fn stt_catalog_list(app: AppHandle) -> Result<Vec<ModelRow>, String> {
             default_quant: m.quant.clone(),
             repository: m.repository.clone(),
             quants,
+            accuracy_score: accuracy_score(&m.bench),
+            speed_score: speed_score(&m.bench),
+            wer: m.bench.as_ref().and_then(|b| b.wer),
+            wer_language: m.bench.as_ref().and_then(|b| b.lang.clone()),
+            rtf: m.bench.as_ref().and_then(|b| b.rtf),
+            rtf_kind: m.bench.as_ref().and_then(|b| b.rtf_kind.clone()),
         });
     }
     Ok(rows)

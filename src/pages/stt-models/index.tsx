@@ -19,7 +19,24 @@ import { cn } from "@/lib/utils";
 const fmtSize = (bytes: number) =>
   bytes >= 1e9 ? `${(bytes / 1e9).toFixed(2)} GB` : `${Math.round(bytes / 1e6)} MB`;
 
+const ScoreBar = ({ label, value, title }: { label: string; value: number; title: string }) => (
+  <div className="flex items-center gap-2" title={title}>
+    <span className="w-14 text-[11px] text-muted-foreground">{label}</span>
+    <div className="h-1.5 w-24 overflow-hidden rounded-full bg-muted">
+      <div
+        className={cn(
+          "h-full rounded-full",
+          value >= 70 ? "bg-emerald-500" : value >= 40 ? "bg-amber-500" : "bg-red-500/80"
+        )}
+        style={{ width: `${Math.max(3, value)}%` }}
+      />
+    </div>
+    <span className="w-7 text-right text-[11px] tabular-nums text-muted-foreground">{value}</span>
+  </div>
+);
+
 type Filter = "all" | "recommended" | "streaming" | "downloaded";
+type Sort = "default" | "accuracy" | "speed" | "size";
 
 const ModelCard = ({
   model,
@@ -84,6 +101,26 @@ const ModelCard = ({
             {model.translate && " · translation"}
             {model.license && ` · ${model.license}`}
           </p>
+          <div className="flex flex-wrap gap-x-5 gap-y-1 pt-1">
+            <ScoreBar
+              label="Accuracy"
+              value={model.accuracy_score}
+              title={
+                model.wer != null
+                  ? `Word error rate ${model.wer.toFixed(1)}% on FLEURS (${model.wer_language}). Score = 100·e^(−WER/15).`
+                  : "Not benchmarked"
+              }
+            />
+            <ScoreBar
+              label="Speed"
+              value={model.speed_score}
+              title={
+                model.rtf != null
+                  ? `${model.rtf.toFixed(1)}× real time on Handy's reference machine (${model.rtf_kind === "gpu" ? "GPU" : "CPU"}, Ryzen 4750U). Your device will differ. Score = 100·(1−e^(−rtf/8)).`
+                  : "Not benchmarked (assumed slow)"
+              }
+            />
+          </div>
         </div>
 
         <select
@@ -184,6 +221,7 @@ const SttModels = () => {
 
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<Filter>("recommended");
+  const [sort, setSort] = useState<Sort>("default");
   const [quants, setQuants] = useState<Record<string, string>>({});
 
   const quantFor = (m: SttModel) =>
@@ -193,14 +231,19 @@ const SttModels = () => {
 
   const visible = useMemo(() => {
     const t = query.trim().toLowerCase();
-    return models.filter((m) => {
+    const list = models.filter((m) => {
       if (filter === "recommended" && !m.curated) return false;
       if (filter === "streaming" && !m.streaming) return false;
       if (filter === "downloaded" && !m.quants.some((q) => q.downloaded)) return false;
       if (!t) return true;
       return `${m.name} ${m.family} ${m.description} ${m.id}`.toLowerCase().includes(t);
     });
-  }, [models, query, filter]);
+    const smallest = (m: SttModel) => Math.min(...m.quants.map((q) => q.size));
+    if (sort === "accuracy") list.sort((a, b) => b.accuracy_score - a.accuracy_score || b.speed_score - a.speed_score);
+    else if (sort === "speed") list.sort((a, b) => b.speed_score - a.speed_score || b.accuracy_score - a.accuracy_score);
+    else if (sort === "size") list.sort((a, b) => smallest(a) - smallest(b));
+    return list;
+  }, [models, query, filter, sort]);
 
   const downloadedCount = models.filter((m) => m.quants.some((q) => q.downloaded)).length;
   const usingLocal = selectedSttProvider.provider === LOCAL_MODELS_ID;
@@ -240,6 +283,19 @@ const SttModels = () => {
             </Button>
           ))}
         </div>
+        <div className="flex items-center gap-2 text-xs text-muted-foreground">
+          <span>Sort by</span>
+          <select
+            value={sort}
+            onChange={(e) => setSort(e.target.value as Sort)}
+            className="h-7 rounded-md border bg-background px-2 text-xs text-foreground"
+          >
+            <option value="default">Recommended</option>
+            <option value="accuracy">Accuracy (best first)</option>
+            <option value="speed">Speed (fastest first)</option>
+            <option value="size">Size (smallest first)</option>
+          </select>
+        </div>
         {!usingLocal && downloadedCount > 0 && (
           <p className="text-xs text-muted-foreground">
             Click “Use this model” on a downloaded model to switch your speech provider to it.
@@ -266,8 +322,9 @@ const SttModels = () => {
       </div>
 
       <p className="text-[11px] text-muted-foreground/70">
-        Model catalog and engine from Handy and transcribe.cpp (MIT). Models are downloaded from Hugging Face and
-        are subject to their own licences.
+        Accuracy and speed scores come from Handy's published benchmarks (FLEURS word error rate; speed measured on
+        a Ryzen 4750U), so treat them as relative guides: speed on your Mac will differ. Model catalog and engine from
+        Handy and transcribe.cpp (MIT). Models are downloaded from Hugging Face under their own licences.
       </p>
     </PageLayout>
   );

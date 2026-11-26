@@ -26,6 +26,12 @@ export interface SttModel {
   default_quant: string;
   repository: string;
   quants: SttQuant[];
+  accuracy_score: number;
+  speed_score: number;
+  wer: number | null;
+  wer_language: string | null;
+  rtf: number | null;
+  rtf_kind: string | null;
 }
 
 export interface SttProgress {
