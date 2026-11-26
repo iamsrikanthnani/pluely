@@ -12,6 +12,8 @@ import {
   LoaderIcon,
   AudioLinesIcon,
   CameraIcon,
+  MicIcon,
+  MicOffIcon,
   PlusIcon,
   XIcon,
 } from "lucide-react";
@@ -19,6 +21,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { ModeSwitcher } from "./ModeSwitcher";
 import { RecordingPanel } from "./RecordingPanel";
 import { ResultsSection } from "./ResultsSection";
+import { MyVoiceListener } from "./MyVoiceListener";
 import { SettingsPanel } from "./SettingsPanel";
 import { PermissionFlow } from "./PermissionFlow";
 import { QuickActions } from "./QuickActions";
@@ -36,6 +39,11 @@ export const SystemAudio = (props: useSystemAudioType) => {
     liveTranscript,
     latency,
     dismissReply,
+    myVoice,
+    setMyVoice,
+    myVoiceLines,
+    myVoiceNote,
+    handleMyVoiceAudio,
     keepReplyOnStop,
     setKeepReplyOnStop,
     lastAIResponse,
@@ -69,7 +77,7 @@ export const SystemAudio = (props: useSystemAudioType) => {
     scrollAreaRef,
   } = props;
 
-  const { hasActiveLicense, supportsImages } = useApp();
+  const { hasActiveLicense, supportsImages, selectedAudioDevices } = useApp();
 
   // View mode toggle
   const [conversationMode, setConversationMode] = useState(false);
@@ -177,6 +185,14 @@ export const SystemAudio = (props: useSystemAudioType) => {
   };
 
   return (
+    <>
+    {capturing && myVoice && (
+      <MyVoiceListener
+        deviceId={selectedAudioDevices?.input?.id}
+        onUtterance={handleMyVoiceAudio}
+        onError={() => {}}
+      />
+    )}
     <Popover
       open={isPopoverOpen}
       onOpenChange={(open) => {
@@ -252,6 +268,24 @@ export const SystemAudio = (props: useSystemAudioType) => {
                     </Button>
                   )}
 
+                  {/* My voice: your microphone as context (never triggers a reply) */}
+                  {!setupRequired && (
+                    <Button
+                      size="sm"
+                      variant={myVoice ? "default" : "outline"}
+                      onClick={() => setMyVoice(!myVoice)}
+                      className="h-6 text-[10px] gap-1 px-2"
+                      title={
+                        myVoice
+                          ? "Your microphone is on: what you say is added as context. It never triggers a reply. Click to mute."
+                          : "Your microphone is off. Click to include your own voice as context (the AI still only replies to the Mac's audio)."
+                      }
+                    >
+                      {myVoice ? <MicIcon className="w-3 h-3" /> : <MicOffIcon className="w-3 h-3" />}
+                      My voice
+                    </Button>
+                  )}
+
                   {/* New Conversation Button */}
                   {!setupRequired && (
                     <Button
@@ -292,6 +326,18 @@ export const SystemAudio = (props: useSystemAudioType) => {
                       {liveTranscript}
                       <span className="inline-block w-1.5 h-3 bg-primary animate-pulse ml-0.5 align-middle" />
                     </p>
+                  </div>
+                )}
+
+                {/* Your own lines (context only) */}
+                {myVoice && (myVoiceLines.length > 0 || myVoiceNote) && (
+                  <div className="rounded-lg border border-dashed p-2 space-y-0.5">
+                    {myVoiceLines.slice(-3).map((l) => (
+                      <p key={l.id} className="text-[11px] text-muted-foreground">
+                        <span className="font-semibold">You:</span> {l.text}
+                      </p>
+                    ))}
+                    {myVoiceNote && <p className="text-[10px] text-amber-600">{myVoiceNote}</p>}
                   </div>
                 )}
 
@@ -420,5 +466,6 @@ export const SystemAudio = (props: useSystemAudioType) => {
         </PopoverContent>
       )}
     </Popover>
+    </>
   );
 };

@@ -42,6 +42,8 @@ static EXEC_CONFIG: Lazy<Result<ExecutionConfig, String>> = Lazy::new(|| {
 });
 
 static SESSION: Lazy<Mutex<Option<Session>>> = Lazy::new(|| Mutex::new(None));
+/// Second session for one-shot clips that arrive while the main session is streaming.
+static ONESHOT: Lazy<Mutex<Option<Session>>> = Lazy::new(|| Mutex::new(None));
 
 #[derive(Serialize)]
 pub struct ParakeetStatus {
@@ -144,18 +146,18 @@ pub async fn local_parakeet_transcribe(
         if samples.len() < 1600 {
             return Ok(String::new());
         }
-        let mut guard = SESSION.lock().map_err(|_| "STT state poisoned".to_string())?;
-        // Never disturb a live stream: use a throwaway session for one-shot clips instead.
-        let mut tmp;
-        let session = if guard.as_ref().map(|s| s.streaming).unwrap_or(false) {
-            tmp = load_session(&app)?;
-            &mut tmp
-        } else {
-            if guard.is_none() {
-                *guard = Some(load_session(&app)?);
-            }
-            guard.as_mut().unwrap()
-        };
+        // While a live stream is running on the main session, one-shot clips (your microphone) use a
+        // second, reusable session, loaded once. They must neither wait on nor disturb the stream.
+        let streaming = SESSION
+            .lock()
+            .map(|g| g.as_ref().map(|s| s.streaming).unwrap_or(false))
+            .map_err(|_| "STT state poisoned".to_string())?;
+        let slot: &Mutex<Option<Session>> = if streaming { &ONESHOT } else { &SESSION };
+        let mut guard = slot.lock().map_err(|_| "STT state poisoned".to_string())?;
+        if guard.is_none() {
+            *guard = Some(load_session(&app)?);
+        }
+        let session = guard.as_mut().unwrap();
         let out = session
             .asr
             .transcribe_audio_multitalker(&samples)

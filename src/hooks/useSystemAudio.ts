@@ -9,6 +9,7 @@ import { cliAgentForProvider, modelVar, warmCliAgent } from "@/lib/functions/cli
 import { buildEnhancedSystemPrompt } from "@/lib/functions/ai-response.function";
 import { subscribe } from "@/lib/tauri-events";
 import { getLiveTextCatalog } from "@/lib/live-text-pref";
+import { getMyVoice, setMyVoicePref, isEcho, withMyVoiceContext } from "@/lib/my-voice";
 import {
   getKeepReplyOnStop,
   setKeepReplyOnStop as persistKeepReplyOnStop,
@@ -183,6 +184,31 @@ export function useSystemAudio() {
     persistKeepReplyOnStop(on);
   }, []);
 
+  // "My voice": your microphone as context during Auto-detect. It never triggers a reply.
+  const [myVoice, setMyVoiceState] = useState<boolean>(getMyVoice());
+  const myVoiceRef = useRef(myVoice);
+  const [myVoiceLines, setMyVoiceLines] = useState<{ id: string; text: string; at: number }[]>([]);
+  const myVoiceLinesRef = useRef<{ id: string; text: string; at: number }[]>([]);
+  const [myVoiceNote, setMyVoiceNote] = useState("");
+  const recentMacRef = useRef<{ text: string; at: number }[]>([]); // what the Mac side said lately (echo check)
+  const setMyVoice = useCallback((on: boolean) => {
+    myVoiceRef.current = on;
+    setMyVoiceState(on);
+    setMyVoicePref(on);
+    if (!on) setMyVoiceNote("");
+  }, []);
+  const toggleMyVoice = useCallback(() => setMyVoice(!myVoiceRef.current), [setMyVoice]);
+
+  /** Your recent lines, minus any that are only the Mac's sound leaking into the mic; clears them. */
+  const takeMyVoiceContext = useCallback((): string[] => {
+    const now = Date.now();
+    const mac = recentMacRef.current.map((r) => r.text);
+    const keep = myVoiceLinesRef.current.filter((l) => now - l.at < 120000 && !isEcho(l.text, mac));
+    myVoiceLinesRef.current = [];
+    setMyVoiceLines([]);
+    return keep.map((l) => l.text);
+  }, []);
+
   // Which live engine runs for the current capture: ONNX Parakeet, a streaming catalog model, or none.
   const liveKindRef = useRef<"parakeet" | "catalog" | null>(null);
   const isLocalParakeet = selectedSttProvider.provider === LOCAL_PARAKEET_ID;
@@ -203,7 +229,7 @@ export function useSystemAudio() {
         const v = selectedSttProvider.variables ?? {};
         const [id, quant] = (v.MODEL ?? v.model ?? "").split("|");
         // Live text is opt-in: finalising a streamed sentence is slower than one-shot transcription.
-        if (id && quant && getLiveTextCatalog()) {
+        if (id && quant && getLiveTextCatalog() && !myVoiceRef.current) {
           await invoke("stt_catalog_stream_start", { id, quant });
           liveKindRef.current = "catalog";
         }
@@ -384,8 +410,17 @@ export function useSystemAudio() {
                   .sort((a, b) => a.timestamp - b.timestamp)
                   .map((msg) => ({ role: msg.role, content: msg.content }));
 
+                // Remember what the Mac side said (for the echo check) and hand your recent lines to the AI
+                // as context inside this same request: no extra call, so no extra latency.
+                const nowMs = Date.now();
+                recentMacRef.current = [
+                  ...recentMacRef.current.filter((r) => nowMs - r.at < 30000),
+                  { text: transcription, at: nowMs },
+                ];
+                const forAI = withMyVoiceContext(takeMyVoiceContext(), transcription);
+
                 await processWithAI(
-                  transcription,
+                  forAI,
                   effectiveSystemPrompt,
                   previousMessages
                 );
@@ -667,6 +702,9 @@ export function useSystemAudio() {
   const startCapture = useCallback(async () => {
     try {
       setError("");
+      myVoiceLinesRef.current = [];
+      setMyVoiceLines([]);
+      recentMacRef.current = [];
       setLastTranscription("");
       setLastAIResponse("");
 
@@ -737,6 +775,9 @@ export function useSystemAudio() {
       await invoke<string>("stop_system_audio_capture");
       await stopLive();
       setLiveTranscript("");
+      myVoiceLinesRef.current = [];
+      setMyVoiceLines([]);
+      setMyVoiceNote("");
 
       // Reset ALL states
       setCapturing(false);
@@ -1009,6 +1050,41 @@ export function useSystemAudio() {
     ignoreContinuousRecording,
   ]);
 
+  /** One finished sentence from your microphone: transcribe it with the selected speech engine. */
+  const handleMyVoiceAudio = useCallback(
+    async (blob: Blob) => {
+      if (!selectedSttProvider.provider) return;
+      try {
+        const providerConfig = allSttProviders.find((p) => p.id === selectedSttProvider.provider);
+        const text = (
+          await fetchSTT({ provider: providerConfig, selectedProvider: selectedSttProvider, audio: blob })
+        ).trim();
+        if (text.length < 2) return;
+        // fetchSTT reports problems in-band as text (download notices, engine errors)
+        if (/^(Local STT Error|Downloading|No local model|Local Parakeet|Pluely)/i.test(text)) {
+          setMyVoiceNote(text);
+          return;
+        }
+        const macSide = recentMacRef.current.filter((r) => Date.now() - r.at < 30000).map((r) => r.text);
+        if (isEcho(text, macSide)) return; // the Mac's sound leaking into your mic
+        setMyVoiceNote("");
+        myVoiceLinesRef.current = [
+          ...myVoiceLinesRef.current,
+          { id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, text, at: Date.now() },
+        ].slice(-5);
+        setMyVoiceLines(myVoiceLinesRef.current);
+      } catch (e) {
+        setMyVoiceNote(`My voice: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    },
+    [selectedSttProvider, allSttProviders]
+  );
+
+  // Turn My voice on/off from the shortcut (default Cmd/Ctrl+Shift+Y)
+  useEffect(() => {
+    globalShortcuts.registerCustomShortcutCallback("my_voice", () => toggleMyVoice());
+  }, [toggleMyVoice]);
+
   // Close the reply panel (the reply itself stays recallable with the Last Reply shortcut).
   const dismissReply = useCallback(() => {
     setLastTranscription("");
@@ -1043,6 +1119,11 @@ export function useSystemAudio() {
 
   return {
     capturing,
+    myVoice,
+    setMyVoice,
+    myVoiceLines,
+    myVoiceNote,
+    handleMyVoiceAudio,
     keepReplyOnStop,
     setKeepReplyOnStop,
     dismissReply,
