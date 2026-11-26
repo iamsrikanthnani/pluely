@@ -313,18 +313,21 @@ words** — the text is either answered, carried, or reported.
 
 What exists:
 
+- `npm test` → `tests/listen-session.test.ts` — 18 node:test cases covering every row of §3.7 and §3.8.
+  `tests/` is in the tsconfig `include`, so `npm run build` type-checks the suite along with the app.
 - `src-tauri/src/queue_gate.rs` — 9 Rust unit tests: the audio-time bound and its sample-rate dependence,
   refusal/recovery, sticky-then-clearing overload flag, drop counting, oversized-message safety, no
-  underflow, and a concurrent producer/consumer consistency check. Run with `cargo test` in `src-tauri`
-  (needs a Rust toolchain; *not run in this environment* — `cargo` is not installed here).
-- `tests/listen-session.test.ts` — 18 node:test cases covering every row of §3.7 and §3.8, run with
-  `node --test tests/listen-session.test.ts`. All 18 pass.
+  underflow, and a concurrent producer/consumer consistency check. Run with `cargo test --lib` in
+  `src-tauri` (needs a Rust toolchain on `PATH`).
 - Type/build gate: `npm run build` (`tsc && vite build`).
 
-There is no `npm test` script yet, and no automated coverage of the Rust↔JS sequence in §3.5–3.6 — the
-overload/fallback ordering and the compute-lease release are the two things most worth a real test, and
-they need a device and a slow model. Until then, `LOCAL_SETUP.md`'s status line stands: **live capture end
-to end is unverified on hardware.**
+Last run on this branch: **9/9 Rust tests pass** (the whole `pluely` lib compiles, 2m13s debug profile),
+**18/18 JS tests pass**, `npm run build` clean.
+
+What is *not* covered: the Rust↔JS sequence in §3.5–3.6 — the overload/fallback ordering and the
+compute-lease release are the two things most worth an automated test, and they need a device and a slow
+model. Until then, `LOCAL_SETUP.md`'s status line stands: **live capture end to end is unverified on
+hardware.**
 
 Manual scenarios to run before releasing a Listen change:
 

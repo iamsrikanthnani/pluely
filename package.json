@@ -37,6 +37,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "test": "node --test tests/listen-session.test.ts",
     "preview": "vite preview",
     "tauri": "tauri"
   },

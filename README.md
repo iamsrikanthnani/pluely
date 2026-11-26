@@ -156,9 +156,9 @@ Deep reference — modules, event/command contract, concurrency map, error table
 Check your work before committing:
 
 ```bash
-npm run build                            # tsc + vite
-node --test tests/listen-session.test.ts # 18 cases: ordering, newest-wins, cancellation carry-over
-(cd src-tauri && cargo test)             # queue-gate tests, incl. concurrent producer/consumer
+npm test                                 # 18 cases: ordering, newest-wins, cancellation carry-over
+npm run build                            # tsc (src + tests) + vite
+(cd src-tauri && cargo test --lib)       # queue-gate tests, incl. concurrent producer/consumer
 ```
 
 ---
