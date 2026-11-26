@@ -109,6 +109,7 @@ pub fn handle_shortcut_action<R: Runtime>(app: &AppHandle<R>, action_id: &str) {
         "audio_recording" => handle_audio_shortcut(app),
         "screenshot" => handle_screenshot_shortcut(app),
         "system_audio" => handle_system_audio_shortcut(app),
+        "last_reply" => handle_last_reply(app),
         custom_action => {
             // Emit custom action event for frontend to handle
             if let Some(window) = app.get_webview_window("main") {
@@ -300,6 +301,26 @@ fn handle_system_audio_shortcut<R: Runtime>(app: &AppHandle<R>) {
         // Emit event to toggle system audio capture - frontend will determine current state
         if let Err(e) = window.emit("toggle-system-audio", json!({})) {
             eprintln!("Failed to emit system audio event: {}", e);
+        }
+    }
+}
+
+/// Show the last AI reply: make the window visible WITHOUT taking focus (so a call or screen share
+/// keeps focus), then let the frontend decide what to display.
+fn handle_last_reply<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(window) = app.get_webview_window("main") {
+        if let Ok(false) = window.is_visible() {
+            if let Err(e) = window.show() {
+                eprintln!("Failed to show window: {}", e);
+                return;
+            }
+            #[cfg(target_os = "macos")]
+            if let Ok(panel) = app.get_webview_panel("main") {
+                panel.show();
+            }
+        }
+        if let Err(e) = window.emit("recall-last-reply", json!({})) {
+            eprintln!("Failed to emit recall-last-reply event: {}", e);
         }
     }
 }

@@ -60,6 +60,9 @@ interface SettingsPanelProps {
   setUseSystemPrompt: (value: boolean) => void;
   contextContent: string;
   setContextContent: (content: string) => void;
+  // Last reply
+  keepReplyOnStop: boolean;
+  setKeepReplyOnStop: (value: boolean) => void;
 }
 
 export const SettingsPanel = ({
@@ -69,6 +72,8 @@ export const SettingsPanel = ({
   setUseSystemPrompt,
   contextContent,
   setContextContent,
+  keepReplyOnStop,
+  setKeepReplyOnStop,
 }: SettingsPanelProps) => {
   const [isOpen, setIsOpen] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -222,6 +227,18 @@ export const SettingsPanel = ({
 
             <div className="flex items-center justify-between gap-4">
               <div className="flex-1">
+                <Label className="text-xs font-medium">Keep last reply on screen</Label>
+                <p className="text-[10px] text-muted-foreground mt-0.5">
+                  {keepReplyOnStop
+                    ? "Stays after you stop; close it with the X. Recall any time with the Last Reply shortcut."
+                    : "Cleared when you stop. You can still recall it with the Last Reply shortcut."}
+                </p>
+              </div>
+              <Switch checked={keepReplyOnStop} onCheckedChange={setKeepReplyOnStop} />
+            </div>
+
+            <div className="flex items-center justify-between">
+              <div>
                 <Label className="text-xs font-medium">Use System Prompt</Label>
                 <p className="text-[10px] text-muted-foreground mt-0.5">
                   {useSystemPrompt

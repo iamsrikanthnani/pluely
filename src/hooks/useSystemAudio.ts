@@ -10,6 +10,13 @@ import { buildEnhancedSystemPrompt } from "@/lib/functions/ai-response.function"
 import { subscribe } from "@/lib/tauri-events";
 import { getLiveTextCatalog } from "@/lib/live-text-pref";
 import {
+  getKeepReplyOnStop,
+  setKeepReplyOnStop as persistKeepReplyOnStop,
+  saveLastReply,
+  loadLastReply,
+  SavedReply,
+} from "@/lib/reply-prefs";
+import {
   DEFAULT_QUICK_ACTIONS,
   DEFAULT_SYSTEM_PROMPT,
   STORAGE_KEYS,
@@ -166,6 +173,16 @@ export function useSystemAudio() {
   // Per-reply timing shown in the window: speech-to-text, first word of the answer, whole answer.
   const [latency, setLatency] = useState<{ stt_ms: number | null; first_ms: number | null; total_ms: number } | null>(null);
   const sttMsRef = useRef<number | null>(null);
+  // Keep the last reply on screen after stopping (user setting) and recall it with a shortcut.
+  const [keepReplyOnStop, setKeepReplyOnStopState] = useState<boolean>(getKeepReplyOnStop());
+  const keepReplyRef = useRef(keepReplyOnStop);
+  const lastReplyRef = useRef<SavedReply | null>(loadLastReply());
+  const setKeepReplyOnStop = useCallback((on: boolean) => {
+    keepReplyRef.current = on;
+    setKeepReplyOnStopState(on);
+    persistKeepReplyOnStop(on);
+  }, []);
+
   // Which live engine runs for the current capture: ONNX Parakeet, a streaming catalog model, or none.
   const liveKindRef = useRef<"parakeet" | "catalog" | null>(null);
   const isLocalParakeet = selectedSttProvider.provider === LOCAL_PARAKEET_ID;
@@ -612,6 +629,9 @@ export function useSystemAudio() {
         }
 
         if (fullResponse) {
+          const saved = { transcription, response: fullResponse, at: Date.now() };
+          lastReplyRef.current = saved;
+          saveLastReply(saved);
           const timestamp = Date.now();
           setConversation((prev) => ({
             ...prev,
@@ -647,6 +667,8 @@ export function useSystemAudio() {
   const startCapture = useCallback(async () => {
     try {
       setError("");
+      setLastTranscription("");
+      setLastAIResponse("");
 
       const hasAccess = await invoke<boolean>("check_system_audio_access");
       if (!hasAccess) {
@@ -723,8 +745,11 @@ export function useSystemAudio() {
       setIsContinuousMode(false);
       setIsRecordingInContinuousMode(false);
       setRecordingProgress(0);
-      setLastTranscription("");
-      setLastAIResponse("");
+      // Keep the last reply on screen (until dismissed) unless the user turned that off.
+      if (!keepReplyRef.current) {
+        setLastTranscription("");
+        setLastAIResponse("");
+      }
       setError("");
       setIsPopoverOpen(false);
     } catch (err) {
@@ -798,15 +823,20 @@ export function useSystemAudio() {
     resizeWindow,
   ]);
 
+  // The toggle shortcut must see the CURRENT capture state. (It used to close over the state from the
+  // first render, so it could only ever start capture: pressing it while capturing restarted it.)
+  const captureCtl = useRef({ capturing, startCapture, stopCapture });
+  captureCtl.current = { capturing, startCapture, stopCapture };
   useEffect(() => {
     globalShortcuts.registerSystemAudioCallback(async () => {
-      if (capturing) {
-        await stopCapture();
+      const c = captureCtl.current;
+      if (c.capturing) {
+        await c.stopCapture();
       } else {
-        await startCapture();
+        await c.startCapture();
       }
     });
-  }, [startCapture, stopCapture]);
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -979,8 +1009,44 @@ export function useSystemAudio() {
     ignoreContinuousRecording,
   ]);
 
+  // Close the reply panel (the reply itself stays recallable with the Last Reply shortcut).
+  const dismissReply = useCallback(() => {
+    setLastTranscription("");
+    setLastAIResponse("");
+    setError("");
+    setIsPopoverOpen(false);
+    resizeWindow(false);
+  }, [resizeWindow]);
+
+  // Latest values for the shortcut handler without re-subscribing on every render.
+  const recallStateRef = useRef({ capturing, isProcessing, isAIProcessing, lastAIResponse });
+  recallStateRef.current = { capturing, isProcessing, isAIProcessing, lastAIResponse };
+
+  /** Last Reply shortcut: show the last reply; press again to hide it. Never interrupts a live reply. */
+  const recallLastReply = useCallback(() => {
+    const st = recallStateRef.current;
+    if (st.isProcessing || st.isAIProcessing) return; // a reply is being produced and is already visible
+    if (st.lastAIResponse) {
+      if (!st.capturing) dismissReply(); // showing a kept/recalled reply: toggle it off
+      return;
+    }
+    const saved = lastReplyRef.current ?? loadLastReply();
+    if (!saved) {
+      setError("No reply to show yet.");
+      return;
+    }
+    setLastTranscription(saved.transcription);
+    setLastAIResponse(saved.response); // the popover opens and the window resizes by itself
+  }, [dismissReply]);
+
+  useEffect(() => subscribe("recall-last-reply", () => recallLastReply()), [recallLastReply]);
+
   return {
     capturing,
+    keepReplyOnStop,
+    setKeepReplyOnStop,
+    dismissReply,
+    recallLastReply,
     isProcessing,
     isAIProcessing,
     lastTranscription,

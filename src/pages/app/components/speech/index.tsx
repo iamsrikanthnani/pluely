@@ -35,6 +35,9 @@ export const SystemAudio = (props: useSystemAudioType) => {
     lastTranscription,
     liveTranscript,
     latency,
+    dismissReply,
+    keepReplyOnStop,
+    setKeepReplyOnStop,
     lastAIResponse,
     error,
     setupRequired,
@@ -48,7 +51,6 @@ export const SystemAudio = (props: useSystemAudioType) => {
     setContextContent,
     startNewConversation,
     conversation,
-    resizeWindow,
     quickActions,
     addQuickAction,
     removeQuickAction,
@@ -198,7 +200,8 @@ export const SystemAudio = (props: useSystemAudioType) => {
         </Button>
       </PopoverTrigger>
 
-      {(capturing || setupRequired || error) && (
+      {/* Also mount for a reply with capture off (kept after stopping, or recalled with the shortcut) */}
+      {(capturing || setupRequired || error || !!lastAIResponse || isAIProcessing) && (
         <PopoverContent
           align="end"
           side="bottom"
@@ -270,10 +273,7 @@ export const SystemAudio = (props: useSystemAudioType) => {
                       variant="ghost"
                       className="h-6 w-6"
                       title="Close"
-                      onClick={() => {
-                        setIsPopoverOpen(false);
-                        resizeWindow(false);
-                      }}
+                      onClick={dismissReply}
                     >
                       <XIcon className="h-3.5 w-3.5" />
                     </Button>
@@ -390,6 +390,8 @@ export const SystemAudio = (props: useSystemAudioType) => {
                       setUseSystemPrompt={setUseSystemPrompt}
                       contextContent={contextContent}
                       setContextContent={setContextContent}
+                      keepReplyOnStop={keepReplyOnStop}
+                      setKeepReplyOnStop={setKeepReplyOnStop}
                     />
 
                     {/* Help/Keyboard Shortcuts */}
