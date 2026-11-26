@@ -10,6 +10,25 @@ _One overlay, no tab, no trace._
 
 ---
 
+## 🧭 Read this first: this repository is the local-first fork
+
+Everything below this box describes **upstream Pluely v1** — hosted models, paid plans, signed binaries with
+no source. What you have checked out here is a fork that runs entirely on your machine, under GPL-3:
+
+- **Speech-to-text is local.** NVIDIA Parakeet multitalker (int8 ONNX + Nemotron-3 diarization) and Whisper
+  through transcribe-cpp, with a GGUF model catalog. Models download into the app data dir on first use, and
+  nothing leaves the machine on those providers.
+- **The answer engine is a CLI you already have.** Claude Code and Qoder run as persistent warm processes
+  over `stream-json`, so there is no key to manage and no cold start per message. HTTP providers still work
+  through curl templates.
+- **No Pluely cloud.** Licence gating and hosted-API routing are removed from this fork; provider secrets
+  stay in the OS keychain.
+- **Dev Space** (the `/ai-speech` page) is where the model catalog, latency probes and audio settings live.
+
+Build it: [LOCAL_SETUP.md](LOCAL_SETUP.md) · Understand it: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+
+---
+
 [![Website](https://img.shields.io/badge/Website-pluely.com-blue)](https://pluely.com/)
 [![Docs](https://img.shields.io/badge/Docs-docs.pluely.com-blue)](https://docs.pluely.com)
 [![Tauri](https://img.shields.io/badge/Built%20with-Tauri-orange)](https://tauri.app/)
@@ -75,6 +94,18 @@ Type a question, dictate it with push-to-talk, or let Pluely see your screen: ca
 
 Hit Start and Pluely transcribes your mic and system audio live, with speaker labels and language selection. Automatic responses fire when someone asks a question, after every pause, or only when you tap Suggest. Smart follow-up chips appear under each answer, generated from the actual conversation. Every session is saved as a meeting with its full transcript.
 
+In this fork the pipeline underneath that is one native flow, not an effect loop: the capture loop segments
+speech, feeds **only the speech hops** (plus pre-roll) to a local streaming model, and flushes each utterance
+**in order, in Rust, at the endpoint** — so the final text of an utterance never races the next utterance's
+audio, and no base64 WAV crosses the bridge on the live path. Queued audio is bounded to ~2 seconds, so a slow
+model cannot stall capture or fall behind forever; when the queue saturates, the stream is ended first and that
+utterance is re-run one-shot. The UI registers its listeners once for the life of the session, identifies every
+event by `(capture, utterance)`, always answers the newest finalized utterance, and folds anything left unanswered
+— including your own words when an answer is cancelled — into the next request instead of dropping it. Latency is
+reported from one anchor: the moment you stopped speaking.
+
+Details, the event contract, and every failure mode: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#3-the-listen-pipeline).
+
 ## 🧰 What else is in the box
 
 - **200+ hosted models** on Pro plans: GPT, Gemini, Claude, Llama and more, searchable and switchable mid-conversation, no API keys to manage.
@@ -86,6 +117,51 @@ Hit Start and Pluely transcribes your mic and system audio live, with speaker la
 - **Custom prompts with knowledge files**, a document library, plan and usage meters, and identical builds for macOS, Windows, and Linux.
 
 The full tour with visuals is at **[pluely.com/features](https://pluely.com/features)**, and pricing is at **[pluely.com/pricing](https://pluely.com/pricing)**.
+
+## 🏗 Architecture (this fork)
+
+Tauri 2 + Rust on the inside, React 19 + TypeScript on the outside, joined by commands going one way and
+events going the other. Timing-critical work is native; policy and presentation are JS.
+
+```
+ CoreAudio tap / WASAPI / Pulse monitor + mic   (cpal → ring buffer → Stream<f32>)
+        │
+        ▼
+ VAD + endpointing ── speech hops only ──►  live STT workers        one-shot fallback
+        │ Parakeet multitalker (ONNX)      └─ bounded by 2 s of audio ─┘
+        │ catalog GGUF (transcribe-cpp)
+        ▼
+ speech-endpoint · speech-detected · speech-final  (each tagged capture_id / utterance_id)
+        ▼
+ ListenSession (pure TS: newest wins, carry what went unanswered)
+        ▼
+ warm CLI process (Claude Code / Qoder, stream-json)  ·  or any HTTP provider via curl template
+        ▼
+ Streamdown, streamed into the overlay
+```
+
+The five rules that keep it fast and honest:
+
+1. **Never block capture.** Audio admission is counted in milliseconds, not messages; past 2 s, new audio is
+   refused and that utterance is re-transcribed one-shot instead.
+2. **Order by construction.** A flush is queued behind its own audio on the same worker channel; one-shot
+   transcriptions are serialised per capture.
+3. **One listener set, one session object.** No re-subscribing mid-call, so no event can fall in a gap.
+4. **Nothing spoken is lost.** A cancelled or superseded answer's words, and your own, go into the next request.
+5. **One clock per measurement.** Rust reports endpoint→text; JS reports text→first token; the UI adds them.
+
+Deep reference — modules, event/command contract, concurrency map, error table, deferred stages:
+**[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
+
+Check your work before committing:
+
+```bash
+npm run build                            # tsc + vite
+node --test tests/listen-session.test.ts # 18 cases: ordering, newest-wins, cancellation carry-over
+(cd src-tauri && cargo test)             # queue-gate tests, incl. concurrent producer/consumer
+```
+
+---
 
 ## 📚 Documentation
 
