@@ -1,5 +1,4 @@
-import { useMemo, useState } from "react";
-import { PageLayout } from "@/layouts";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Button, Input, Badge, Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components";
 import {
   DownloadIcon,
@@ -217,13 +216,19 @@ const ModelCard = ({
   );
 };
 
-const SttModels = () => {
-  const state = useSttModels();
+export const LocalModelsPanel = ({ state }: { state: ReturnType<typeof useSttModels> }) => {
   const { models, loading, error } = state;
   const { selectedSttProvider } = useApp();
 
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<Filter>("recommended");
+  // Open on "Downloaded" once, when something is downloaded, so your active model is the first thing you see.
+  const autoFiltered = useRef(false);
+  useEffect(() => {
+    if (autoFiltered.current || loading) return;
+    autoFiltered.current = true;
+    if (models.some((m) => m.quants.some((q) => q.downloaded))) setFilter("downloaded");
+  }, [loading, models]);
   const [sort, setSort] = useState<Sort>("default");
   const [quants, setQuants] = useState<Record<string, string>>({});
 
@@ -252,10 +257,7 @@ const SttModels = () => {
   const usingLocal = selectedSttProvider.provider === LOCAL_MODELS_ID;
 
   return (
-    <PageLayout
-      title="Speech Models"
-      description="Download, manage and choose offline speech-to-text models. Everything runs on your device."
-    >
+    <div className="space-y-4">
       <div className="flex flex-col gap-3">
         <div className="relative">
           <SearchIcon className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
@@ -341,8 +343,7 @@ const SttModels = () => {
         a Ryzen 4750U), so treat them as relative guides: speed on your Mac will differ. Model catalog and engine from
         Handy and transcribe.cpp (MIT). Models are downloaded from Hugging Face under their own licences.
       </p>
-    </PageLayout>
+    </div>
   );
 };
 
-export default SttModels;

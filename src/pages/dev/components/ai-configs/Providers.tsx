@@ -4,7 +4,6 @@ import curl2Json, { ResultJSON } from "@bany/curl-to-json";
 import { KeyIcon, TrashIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { cliAgentForProvider } from "@/lib/functions/cli-agent.function";
-import { CliModelPicker } from "../cli-agents/CliModelPicker";
 
 export const Providers = ({
   allAiProviders,
@@ -50,7 +49,7 @@ export const Providers = ({
         />
         <Selection
           selected={selectedAIProvider?.provider}
-          options={allAiProviders?.map((provider) => {
+          options={allAiProviders?.filter((p) => !cliAgentForProvider(p.id)).map((provider) => {
             const json = curl2Json(provider?.curl);
             return {
               label: provider?.isCustom
@@ -64,8 +63,7 @@ export const Providers = ({
           onChange={(value) => {
             onSetSelectedAIProvider({
               provider: value,
-              // Claude defaults to Haiku: ~0.6 s to first word vs ~0.9 s for Sonnet (measured, warm)
-              variables: cliAgentForProvider(value) === "claude" ? { model: "haiku" } : {},
+              variables: {},
             });
           }}
         />
@@ -186,29 +184,6 @@ export const Providers = ({
               if (!variable?.key || !selectedAIProvider?.variables) return "";
               return selectedAIProvider.variables[variable.key] || "";
             };
-
-            const cliAgent = cliAgentForProvider(selectedAIProvider?.provider);
-            if (cliAgent && variable?.key === "model") {
-              return (
-                <div className="space-y-1" key={variable.key}>
-                  <Header
-                    title="Model"
-                    description="Models offered by your logged-in CLI. Your subscription decides which ones work."
-                  />
-                  <CliModelPicker
-                    agent={cliAgent}
-                    value={getVariableValue()}
-                    onChange={(m) => {
-                      if (!selectedAIProvider) return;
-                      onSetSelectedAIProvider({
-                        ...selectedAIProvider,
-                        variables: { ...selectedAIProvider.variables, [variable.key]: m },
-                      });
-                    }}
-                  />
-                </div>
-              );
-            }
 
             return (
               <div className="space-y-1" key={variable?.key}>

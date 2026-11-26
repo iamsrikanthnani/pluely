@@ -1,57 +1,49 @@
-import { AIProviders, STTProviders, CliAgents } from "./components";
+import { useSearchParams } from "react-router-dom";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components";
+import { BrainIcon, MicIcon } from "lucide-react";
 import { useSettings } from "@/hooks";
+import { useSttModels } from "@/hooks/useSttModels";
 import { PageLayout } from "@/layouts";
-import { useApp } from "@/contexts";
-import { LatencyTest } from "./components/cli-agents/LatencyTest";
-import { Link } from "react-router-dom";
+import { ActiveSetup } from "./components/shared/ActiveSetup";
+import { AiPanel } from "./components/shared/AiPanel";
+import { SpeechPanel } from "./components/shared/SpeechPanel";
 
-const DevSpace = () => {
+type Tab = "ai" | "speech";
+
+/** One place for everything about how the app listens and answers. */
+const AiSpeech = () => {
   const settings = useSettings();
-  const { selectedAIProvider } = useApp();
+  const models = useSttModels();
+  const [params, setParams] = useSearchParams();
+  const tab: Tab = params.get("tab") === "speech" ? "speech" : "ai";
+  const go = (t: Tab) => setParams({ tab: t }, { replace: true });
 
   return (
     <PageLayout
-      title="Dev Space"
-      description="Choose and tune your AI backend: coding-agent CLIs, API providers and speech. Test latency for each."
+      title="AI & Speech"
+      description="How the app listens (speech to text) and how it answers (the AI). Pick an engine, then tune it. Everything here is saved on this device."
     >
-      <Tabs defaultValue="cli" className="space-y-4">
+      <ActiveSetup models={models.models} onGo={go} />
+
+      <Tabs value={tab} onValueChange={(v) => go(v as Tab)} className="space-y-5">
         <TabsList>
-          <TabsTrigger value="cli">CLI agents</TabsTrigger>
-          <TabsTrigger value="api">API providers</TabsTrigger>
-          <TabsTrigger value="speech">Speech</TabsTrigger>
+          <TabsTrigger value="ai" className="gap-1.5">
+            <BrainIcon className="h-3.5 w-3.5" /> AI
+          </TabsTrigger>
+          <TabsTrigger value="speech" className="gap-1.5">
+            <MicIcon className="h-3.5 w-3.5" /> Speech
+          </TabsTrigger>
         </TabsList>
 
-        <TabsContent value="cli">
-          <CliAgents />
+        <TabsContent value="ai">
+          <AiPanel settings={settings} />
         </TabsContent>
-
-        <TabsContent value="api" className="space-y-4">
-          {selectedAIProvider.provider && (
-            <div className="space-y-2 rounded-lg border p-4">
-              <h3 className="text-sm font-semibold">Speed of the selected provider</h3>
-              <p className="text-xs text-muted-foreground">
-                Currently selected: <span className="font-mono">{selectedAIProvider.provider}</span>
-              </p>
-              <LatencyTest providerId={selectedAIProvider.provider} variables={selectedAIProvider.variables ?? {}} />
-            </div>
-          )}
-          <AIProviders {...settings} />
-        </TabsContent>
-
-        <TabsContent value="speech" className="space-y-4">
-          <div className="rounded-lg border p-4 text-xs text-muted-foreground">
-            Offline models (download, delete, accuracy and speed scores) are in{" "}
-            <Link to="/speech-models" className="underline">
-              Speech Models
-            </Link>
-            . Cloud speech providers are configured below.
-          </div>
-          <STTProviders {...settings} />
+        <TabsContent value="speech">
+          <SpeechPanel settings={settings} models={models} />
         </TabsContent>
       </Tabs>
     </PageLayout>
   );
 };
 
-export default DevSpace;
+export default AiSpeech;

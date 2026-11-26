@@ -1,6 +1,5 @@
 import {
   Settings,
-  Code,
   MessagesSquare,
   WandSparkles,
   AudioLinesIcon,
@@ -58,20 +57,15 @@ export const useMenuItems = () => {
       href: "/audio",
     },
     {
-      icon: CpuIcon,
-      label: "Speech Models",
-      href: "/speech-models",
-    },
-    {
       icon: SquareSlashIcon,
       label: "Cursor & Shortcuts",
       href: "/shortcuts",
     },
 
     {
-      icon: Code,
-      label: "Dev space",
-      href: "/dev-space",
+      icon: CpuIcon,
+      label: "AI & Speech",
+      href: "/ai-speech",
     },
   ];
 

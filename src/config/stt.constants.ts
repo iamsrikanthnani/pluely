@@ -9,7 +9,7 @@ export const SPEECH_TO_TEXT_PROVIDERS = [
   },
   {
     id: "local-models",
-    name: "Local Models (offline, manage in Speech Models)",
+    name: "Offline models",
     curl: `curl local://models -F "file={{AUDIO}}" -F "language={{LANGUAGE}}"`,
     responseContentPath: "text",
     streaming: false,

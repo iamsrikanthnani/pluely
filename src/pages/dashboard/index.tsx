@@ -2,7 +2,7 @@ import { Link } from "react-router-dom";
 import { PageLayout } from "@/layouts";
 
 const links = [
-  { to: "/speech-models", title: "Speech Models", text: "Download and manage offline speech-to-text models." },
+  { to: "/ai-speech", title: "AI & Speech", text: "Choose and tune the AI that answers and the speech engine that listens." },
   { to: "/audio", title: "Audio", text: "Choose your microphone and system-audio devices." },
   { to: "/responses", title: "Responses", text: "Response length, language and AI provider options." },
   { to: "/settings", title: "Settings", text: "Theme, autostart and window behaviour." },

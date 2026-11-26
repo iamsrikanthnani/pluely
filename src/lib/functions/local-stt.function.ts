@@ -91,7 +91,7 @@ export async function fetchLocalSTT(
     // Catalog model chosen in Speech Models ("<id>|<quant>")
     const [modelId, quant] = (vars.MODEL || "").split("|");
     if (!modelId || !quant) {
-      return "No local model selected. Open Speech Models and click “Use this model”.";
+      return "No local model selected. Open AI & Speech → Speech and click “Use this model”.";
     }
     const wav = await toWav16kMono(audio);
     return await invoke<string>("stt_catalog_transcribe", {

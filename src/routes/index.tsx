@@ -1,4 +1,4 @@
-import { BrowserRouter as Router, Routes, Route } from "react-router-dom";
+import { BrowserRouter as Router, Routes, Route, Navigate } from "react-router-dom";
 import {
   Dashboard,
   App,
@@ -11,7 +11,6 @@ import {
   Screenshot,
   Chats,
   Responses,
-  SttModels,
 } from "@/pages";
 import { DashboardLayout } from "@/layouts";
 
@@ -29,9 +28,10 @@ export default function AppRoutes() {
           <Route path="/screenshot" element={<Screenshot />} />
           <Route path="/settings" element={<Settings />} />
           <Route path="/audio" element={<Audio />} />
-          <Route path="/speech-models" element={<SttModels />} />
+          <Route path="/speech-models" element={<Navigate to="/ai-speech?tab=speech" replace />} />
           <Route path="/responses" element={<Responses />} />
-          <Route path="/dev-space" element={<DevSpace />} />
+          <Route path="/ai-speech" element={<DevSpace />} />
+          <Route path="/dev-space" element={<Navigate to="/ai-speech" replace />} />
         </Route>
       </Routes>
     </Router>

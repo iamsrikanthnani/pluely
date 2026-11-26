@@ -1,4 +1,5 @@
 import { Button, Header, Input, Selection, TextInput } from "@/components";
+import { LOCAL_MODELS_ID, LOCAL_PARAKEET_ID } from "@/lib/functions/local-stt.function";
 import { UseSettingsReturn } from "@/types";
 import curl2Json, { ResultJSON } from "@bany/curl-to-json";
 import { KeyIcon, TrashIcon } from "lucide-react";
@@ -48,7 +49,7 @@ export const Providers = ({
         />
         <Selection
           selected={selectedSttProvider?.provider}
-          options={allSttProviders?.map((provider) => {
+          options={allSttProviders?.filter((p) => p.id !== LOCAL_MODELS_ID && p.id !== LOCAL_PARAKEET_ID).map((provider) => {
             const json = curl2Json(provider?.curl);
             return {
               label: provider?.isCustom
