@@ -3,6 +3,7 @@ mod capture;
 mod cli_agent;
 mod db;
 mod shortcuts;
+mod queue_gate;
 mod stt_catalog;
 mod stt_local;
 mod stt_parakeet;
@@ -23,6 +24,8 @@ pub struct AudioState {
     stream_task: Arc<Mutex<Option<JoinHandle<()>>>>,
     vad_config: Arc<Mutex<VadConfig>>,
     is_capturing: Arc<Mutex<bool>>,
+    /// Increments on every capture start; events carry it so stale ones can be ignored.
+    capture_id: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[tauri::command]
@@ -89,7 +92,6 @@ pub fn run() {
             stt_catalog::stt_catalog_delete,
             stt_catalog::stt_catalog_transcribe,
             stt_catalog::stt_catalog_stream_start,
-            stt_catalog::stt_catalog_stream_flush,
             stt_catalog::stt_catalog_stream_stop,
             stt_parakeet::local_parakeet_model_status,
             stt_parakeet::local_parakeet_download_models,
@@ -97,7 +99,6 @@ pub fn run() {
             stt_parakeet::local_parakeet_stream_start,
             stt_parakeet::local_parakeet_stream_feed,
             stt_parakeet::local_parakeet_stream_stop,
-            stt_parakeet::local_parakeet_stream_flush,
             speaker::start_system_audio_capture,
             speaker::stop_system_audio_capture,
             speaker::manual_stop_continuous,
