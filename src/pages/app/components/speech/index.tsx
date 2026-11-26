@@ -34,6 +34,7 @@ export const SystemAudio = (props: useSystemAudioType) => {
     isAIProcessing,
     lastTranscription,
     liveTranscript,
+    latency,
     lastAIResponse,
     error,
     setupRequired,
@@ -292,6 +293,15 @@ export const SystemAudio = (props: useSystemAudioType) => {
                       <span className="inline-block w-1.5 h-3 bg-primary animate-pulse ml-0.5 align-middle" />
                     </p>
                   </div>
+                )}
+
+                {/* Per-reply timing */}
+                {latency && !isAIProcessing && (
+                  <p className="text-[10px] text-muted-foreground/70" title="Time from the end of your speech to the answer">
+                    ⏱ speech→text {latency.stt_ms != null ? `${Math.round(latency.stt_ms)} ms` : "–"} · first word{" "}
+                    {latency.first_ms != null ? `${Math.round(latency.first_ms)} ms` : "–"} · answer done{" "}
+                    {Math.round(latency.total_ms)} ms
+                  </p>
                 )}
 
                 {/* Screenshot Preview */}

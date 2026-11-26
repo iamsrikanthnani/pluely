@@ -40,7 +40,7 @@ const DEFAULT_VAD_CONFIG: VadConfig = {
   hop_size: 1024,
   sensitivity_rms: 0.012, // Much less sensitive - only real speech
   peak_threshold: 0.035, // Higher threshold - filters clicks/noise
-  silence_chunks: 45, // ~1.0s of required silence
+  silence_chunks: 28, // ~0.65s of required silence (was ~1.0s: lower = faster replies, may split long pauses)
   min_speech_chunks: 7, // ~0.16s - captures short answers
   pre_speech_chunks: 12, // ~0.27s - enough to catch word start
   noise_gate_threshold: 0.003, // Stronger noise filtering
@@ -159,6 +159,9 @@ export function useSystemAudio() {
 
   // Live local Parakeet streaming (VAD mode only): partial text shown while speaking
   const [liveTranscript, setLiveTranscript] = useState("");
+  // Per-reply timing shown in the window: speech-to-text, first word of the answer, whole answer.
+  const [latency, setLatency] = useState<{ stt_ms: number | null; first_ms: number | null; total_ms: number } | null>(null);
+  const sttMsRef = useRef<number | null>(null);
   const localStreamRef = useRef(false);
   const isLocalParakeet = selectedSttProvider.provider === LOCAL_PARAKEET_ID;
 
@@ -276,6 +279,7 @@ export function useSystemAudio() {
 
             setIsProcessing(true);
 
+            const tStt = performance.now();
             // Add timeout wrapper for STT request (30 seconds)
             const sttPromise = localStreamRef.current
               ? invoke<string>("local_parakeet_stream_flush", {
@@ -301,6 +305,7 @@ export function useSystemAudio() {
                 sttPromise,
                 timeoutPromise,
               ]);
+              sttMsRef.current = performance.now() - tStt;
 
               if (transcription.trim()) {
                 setLastTranscription(transcription);
@@ -523,6 +528,8 @@ export function useSystemAudio() {
 
       abortControllerRef.current = new AbortController();
 
+      const tAI = performance.now();
+      let firstMs: number | null = null;
       try {
         setIsAIProcessing(true);
         setLastAIResponse("");
@@ -553,9 +560,11 @@ export function useSystemAudio() {
             userMessage: transcription,
             imagesBase64: [],
           })) {
+            if (firstMs === null && chunk) firstMs = performance.now() - tAI;
             fullResponse += chunk;
             setLastAIResponse((prev) => prev + chunk);
           }
+          setLatency({ stt_ms: sttMsRef.current, first_ms: firstMs, total_ms: performance.now() - tAI });
         } catch (aiError: any) {
           setError(aiError.message || "Failed to get AI response");
         }
@@ -954,6 +963,7 @@ export function useSystemAudio() {
     isAIProcessing,
     lastTranscription,
     liveTranscript,
+    latency,
     lastAIResponse,
     error,
     setupRequired,

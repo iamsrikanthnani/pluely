@@ -1,10 +1,17 @@
 export const AI_PROVIDERS = [
   {
-    // Handled in-app (see claude-cli.function.ts): runs the user's own `claude` CLI so
+    // Handled in-app (see cli-agent.function.ts): runs the user's own `claude` CLI so
     // replies use their Claude subscription login. The curl only declares variables;
     // {{IMAGE}} enables screenshot input (passed to the CLI as files).
     id: "claude-code-cli",
     curl: `curl local://claude-code -d '{"model": "{{MODEL}}", "system": "{{SYSTEM_PROMPT}}", "text": "{{TEXT}}", "image": "{{IMAGE}}"}'`,
+    responseContentPath: "text",
+    streaming: true,
+  },
+  {
+    // Qoder CLI (qodercli): runs your own logged-in Qoder CLI; MODEL e.g. auto / performance (see Dev Space).
+    id: "qoder-cli",
+    curl: `curl local://qoder-cli -d '{"model": "{{MODEL}}", "system": "{{SYSTEM_PROMPT}}", "text": "{{TEXT}}", "image": "{{IMAGE}}"}'`,
     responseContentPath: "text",
     streaming: true,
   },

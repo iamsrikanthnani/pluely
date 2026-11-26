@@ -8,14 +8,12 @@ import {
   MonitorIcon,
   HomeIcon,
   PowerIcon,
-  CoffeeIcon,
-  GlobeIcon,
   BugIcon,
   MessageSquareTextIcon,
   CpuIcon,
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
-import { XIcon, GithubIcon } from "@/components";
+import { GithubIcon } from "@/components";
 
 export const useMenuItems = () => {
   const menu: {
@@ -81,7 +79,7 @@ export const useMenuItems = () => {
     {
       icon: BugIcon,
       label: "Report a bug",
-      href: "https://github.com/iamsrikanthnani/pluely/issues/new?template=bug-report.yml",
+      href: "https://github.com/userisaziz/pluely-local/issues/new",
     },
     {
       icon: PowerIcon,
@@ -98,24 +96,9 @@ export const useMenuItems = () => {
     link: string;
   }[] = [
     {
-      title: "Website",
-      icon: GlobeIcon,
-      link: "https://pluely.com",
-    },
-    {
       title: "Github",
       icon: GithubIcon,
-      link: "https://github.com/iamsrikanthnani/pluely",
-    },
-    {
-      title: "Buy Me a Coffee",
-      icon: CoffeeIcon,
-      link: "https://buymeacoffee.com/srikanthnani",
-    },
-    {
-      title: "Follow on X",
-      icon: XIcon,
-      link: "https://x.com/srikanthnani",
+      link: "https://github.com/userisaziz/pluely-local",
     },
   ];
 

@@ -4,8 +4,9 @@ import {
   SPEECH_TO_TEXT_PROVIDERS,
   STORAGE_KEYS,
 } from "@/config";
-import { getPlatform, safeLocalStorage, trackAppStart } from "@/lib";
+import { getPlatform, safeLocalStorage } from "@/lib";
 import { getShortcutsConfig } from "@/lib/storage";
+import { cliAgentForProvider, modelVar, warmCliAgent } from "@/lib/functions/cli-agent.function";
 import {
   getCustomizableState,
   setCustomizableState,
@@ -153,6 +154,14 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
   const getActiveLicenseStatus = async () => {
     setHasActiveLicense(true);
   };
+
+  // Pre-start the Claude CLI in the background so the first reply is fast (a cold start takes 3-30 s).
+  useEffect(() => {
+    const agent = cliAgentForProvider(selectedAIProvider.provider);
+    if (agent) {
+      warmCliAgent(agent, modelVar(selectedAIProvider.variables));
+    }
+  }, [selectedAIProvider.provider, selectedAIProvider.variables?.model, selectedAIProvider.variables?.MODEL]);
 
   useEffect(() => {
     const syncLicenseState = async () => {
@@ -315,17 +324,6 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
     const initializeApp = async () => {
       // Load license and data
       await getActiveLicenseStatus();
-
-      // Track app start
-      try {
-        const appVersion = await invoke<string>("get_app_version");
-        const storage = await invoke<{
-          instance_id: string;
-        }>("secure_storage_get");
-        await trackAppStart(appVersion, storage.instance_id || "");
-      } catch (error) {
-        console.debug("Failed to track app start:", error);
-      }
     };
     // Load data
     loadData();
