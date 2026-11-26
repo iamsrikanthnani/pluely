@@ -202,7 +202,13 @@ struct Live {
     spawned: Instant,
     last_used: Instant,
     bin: PathBuf,
+    /// the process may hold context we could not clear (Qoder): replace it after this reply
+    needs_reset: bool,
 }
+
+/// The CLI only ever sees the last N exchanges (user + assistant), matching the frontend's
+/// MAX_CONTEXT_EXCHANGES. Keeps prompts small, so replies stay fast however long a call runs.
+const HISTORY_WINDOW: usize = 5;
 
 // Three warm processes at most: Claude (text, no tools = fastest), Qoder (text), and Claude with the
 // Read tool, started lazily the first time a screenshot is sent.
@@ -287,6 +293,7 @@ fn spawn_agent(agent: Agent, bin: &Path, model: &str, system_prompt: &str, safe_
     Ok(Live {
         child, stdin, rx, stderr: err_buf, model: model.to_string(), system_prompt: system_prompt.to_string(),
         transcript: Vec::new(), dir, spawned: Instant::now(), last_used: Instant::now(), bin: bin.to_path_buf(),
+        needs_reset: false,
     })
 }
 
@@ -390,6 +397,55 @@ fn emit_chunk(app: &AppHandle, agent: Agent, rid: &str, text: &str) {
     let _ = app.emit("cli_agent_chunk", serde_json::json!({ "agent": agent.name(), "request_id": rid, "text": text }));
 }
 
+/// Claude's `/clear` wipes the session's memory in ~0.4 s with no model call (verified).
+/// (Qoder accepts `/clear` and `/new` but keeps its memory, also verified, so it is respawned instead.)
+async fn clear_claude(live: &mut Live) -> bool {
+    let msg = serde_json::json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":"/clear"}]}});
+    if live.stdin.write_all(format!("{msg}\n").as_bytes()).await.is_err() || live.stdin.flush().await.is_err() {
+        return false;
+    }
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), live.rx.recv()).await {
+            Ok(Some(line)) => {
+                if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                    if v["type"] == "result" {
+                        return true;
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// After a reply: once the process holds a full window of exchanges, reset its memory in the
+/// background (Claude: /clear; Qoder: fresh process). The next request then sends the last
+/// HISTORY_WINDOW exchanges as context, so the model never sees more than that and the reset never
+/// sits on the critical path.
+fn compact_in_background(agent: Agent, mut g: tokio::sync::OwnedMutexGuard<Option<Live>>) {
+    tokio::spawn(async move {
+        let Some(live) = g.as_mut() else { return };
+        if live.transcript.len() < HISTORY_WINDOW * 2 && !live.needs_reset {
+            return;
+        }
+        if agent == Agent::Claude && !live.needs_reset {
+            if clear_claude(live).await {
+                live.transcript.clear();
+                return;
+            }
+        }
+        // Qoder (or a failed clear): replace the process while idle.
+        let (bin, model, sp) = (live.bin.clone(), live.model.clone(), live.system_prompt.clone());
+        let vision = false;
+        if let Some(old) = g.take() {
+            let _ = std::fs::remove_dir_all(&old.dir);
+        }
+        if let Ok(fresh) = start_agent(agent, &bin, &model, &sp, vision).await {
+            *g = Some(fresh);
+        }
+    });
+}
+
 /// Stop a cancelled turn without losing the warm process: send the CLI's `interrupt` control
 /// request (the turn ends in ~30 ms, verified) and swallow what is left in the background. Killing
 /// the process instead would make the next reply pay a 3-30 s cold start.
@@ -477,12 +533,15 @@ async fn persistent_request(
     let same_convo = hist_pairs.len() == live.transcript.len()
         && hist_pairs.last().map(|l| l.1.trim()) == live.transcript.last().map(|l| l.1.trim());
     if !same_convo {
-        if history.is_empty() {
-            if !live.transcript.is_empty() {
-                prefix.push_str("[New conversation: ignore everything said before this message.]\n\n");
+        if !live.transcript.is_empty() {
+            // New conversation or edited history: wipe what the process remembers.
+            let cleared = agent == Agent::Claude && clear_claude(live).await;
+            if !cleared {
+                prefix.push_str("[Ignore any earlier conversation.]\n");
+                live.needs_reset = true;
             }
-        } else {
-            prefix.push_str("[Ignore any earlier conversation; this is the conversation so far.]\n");
+        }
+        if !history.is_empty() {
             prefix.push_str(&build_context(&history));
             prefix.push_str("\nNow reply only to the latest user message below.\n\n");
         }
@@ -554,7 +613,10 @@ async fn persistent_request(
     });
     match error {
         Some(e) => Err(e),
-        None => Ok(()),
+        None => {
+            compact_in_background(agent, g);
+            Ok(())
+        }
     }
 }
 

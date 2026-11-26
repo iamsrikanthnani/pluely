@@ -360,9 +360,10 @@ export function useSystemAudio() {
                   ? systemPrompt || DEFAULT_SYSTEM_PROMPT
                   : contextContent || DEFAULT_SYSTEM_PROMPT;
 
-                const previousMessages = conversation.messages.map((msg) => {
-                  return { role: msg.role, content: msg.content };
-                });
+                // Conversation is stored newest-first; the AI needs oldest-first.
+                const previousMessages = [...conversation.messages]
+                  .sort((a, b) => a.timestamp - b.timestamp)
+                  .map((msg) => ({ role: msg.role, content: msg.content }));
 
                 await processWithAI(
                   transcription,
@@ -502,9 +503,10 @@ export function useSystemAudio() {
       }
     }
 
-    const previousMessages = updatedMessages.map((msg) => {
-      return { role: msg.role, content: msg.content };
-    });
+    // Oldest-first, like every other caller of fetchAIResponse.
+    const previousMessages = [...updatedMessages]
+      .sort((a, b) => a.timestamp - b.timestamp)
+      .map((msg) => ({ role: msg.role, content: msg.content }));
 
     await processWithAI(action, effectiveSystemPrompt, previousMessages);
   };

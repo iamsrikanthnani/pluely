@@ -10,6 +10,7 @@ import { fetch as tauriFetch } from "@tauri-apps/plugin-http";
 import curl2Json from "@bany/curl-to-json";
 import { cliAgentForProvider, fetchCliAgentResponse } from "./cli-agent.function";
 import { getResponseSettings, RESPONSE_LENGTHS, LANGUAGES } from "@/lib";
+import { MAX_CONTEXT_EXCHANGES } from "../chat-constants";
 import { MARKDOWN_FORMATTING_INSTRUCTIONS } from "@/config/constants";
 
 export function buildEnhancedSystemPrompt(baseSystemPrompt?: string): string {
@@ -57,11 +58,13 @@ export async function* fetchAIResponse(params: {
       provider,
       selectedProvider,
       systemPrompt,
-      history = [],
+      history: fullHistory = [],
       userMessage,
       imagesBase64 = [],
       signal,
     } = params;
+    // History is oldest-first (all callers): keep only the last MAX_CONTEXT_EXCHANGES exchanges.
+    const history = fullHistory.slice(-MAX_CONTEXT_EXCHANGES * 2);
 
     // Check if already aborted
     if (signal?.aborted) {

@@ -124,10 +124,11 @@ export async function* fetchCliAgentResponse(params: {
     Object.entries(variables || {}).map(([k, v]) => [k.toUpperCase(), v])
   );
 
-  // History is stored newest-first; the CLI needs chronological order.
-  const chronological = [...history]
-    .reverse()
-    .map((m) => ({ role: m.role === "assistant" ? "assistant" : "user", content: m.content }));
+  // History arrives oldest-first (already trimmed to the last MAX_CONTEXT_EXCHANGES exchanges).
+  const chronological = history.map((m) => ({
+    role: m.role === "assistant" ? "assistant" : "user",
+    content: m.content,
+  }));
 
   const run = invoke("cli_agent_stream", {
     agent,
