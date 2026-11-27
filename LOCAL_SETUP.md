@@ -26,3 +26,14 @@ Grant "System Audio Recording" to the built app when macOS asks.
 Verified on real audio (synthetic sentence): Whisper base.en and Parakeet transcribe correctly.
 Not verified: live capture end to end, Claude CLI inside the GUI app, Windows/Linux builds.
 Licence: GPL-3.0 (inherited from Pluely).
+
+## Tests
+
+| Command | What it checks | Needs |
+|---|---|---|
+| `npm run test:listen` | The decision logic of Auto-detect (which results are stale, what may start an answer, what a cancelled answer carries forward): 18 unit tests, no browser | Node 22+ |
+| `rustc --edition 2021 --test src-tauri/src/queue_gate.rs -o /tmp/qg && /tmp/qg` | The bounded audio queue (13 tests, including a concurrent producer/consumer and the refused-tail buffer that is kept for the endpoint refill) | Rust |
+| `npm run test:flow` | The real React hook in headless Chrome with a faked backend and scripted events: ordering, cancellation, carry-over, stale captures, a non-streaming speech engine whose slow first result cannot be overtaken (7 scenarios, 15 checks) | Chrome |
+| `npm run test:native` | The real live speech workers against real models: one utterance, back-to-back (no bleed), forced overload with the refused tail refilled, discarded noise, "not live" (16 checks per engine) | macOS, Rust; downloads a 50 MB model. Parakeet runs only if it is installed |
+
+`npm test` runs the first and third. The native and flow tests use temporary files only.

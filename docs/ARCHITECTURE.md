@@ -51,16 +51,27 @@ Rust; everything below it is presentation and policy.
 
 ## 2. Where the time goes
 
-Listen mode, warm path, per utterance:
+Listen mode, warm path, per utterance (measured on an Apple M2 against two real recordings — a 13.7 s spoken
+question and a 40.6 s monologue — replayed at true pace; the same numbers, with how to read them, are in the
+[README](../README.md#-measured-latency-apple-m2)):
 
 ```
  you stop speaking
    ├─ VAD endpoint .............. ~650 ms  (silence_chunks 28 × 1024 samples)
-   ├─ final transcript .......... model-bound, counted natively as `native_ms`
+   ├─ final transcript .......... 1.37 s queued-and-drained + ~0.9 s tail refill  (`native_ms`)
    ├─ request built ............. ~0 ms   (no WAV encode/decode on the live path)
-   ├─ first token ............... model-bound, counted in JS
+   ├─ first token ............... 0.75–1.39 s warm CLI · 0.46–0.64 s Groq, kept-alive
    └─ streamed answer ........... model-bound
 ```
+
+≈ **3.0–3.6 s** from the moment you stop speaking to the first word of the answer on a local pipeline with a
+warm CLI, ≈ **2.7–2.8 s** with the Groq answer path, against **22–29 s** before this work. The long clip (40.6 s)
+refused 3.87 s of audio; recovering it costs 3.49 s now, where re-running the whole utterance cost 48.3–123.1 s.
+
+What the two removed costs were worth, measured: the base64 round trip this replaced cost 180–348 ms to encode,
+~250 ms to carry in one event, and 21–34 ms to decode in the page — 1.54–4.6 MB per utterance. On the answer
+side, spawning a process per message cost 2.88–5.42 s, pasting the history window into that prompt cost 8.81 s,
+and killing a warm process to ask again cost 13.2 s.
 
 The only knobs this app controls are: don't queue behind other work, don't re-send audio that the model
 already has, and don't pay a cold start. The rest is the model's. Ask mode (a typed question) has no VAD
@@ -123,20 +134,31 @@ Because the flush rides the same queue as the audio, ordering is exact: an utter
 after all of its own chunks and before any of the next one's. No audio crosses the IPC boundary on the
 live path; the UI gets text, never base64.
 
-### 3.6 Overload: end the stream, then re-run one-shot
+### 3.6 Overload: keep the refused tail, refill it at the endpoint
 
-If the gate refused audio for this utterance, the stream's text is incomplete by construction, so:
+Audio the gate refuses is not discarded: it accumulates in `Refused` (bounded at 30 s, the upstream cap on
+one utterance) and is handed to the flush for that utterance. The stream's own text is incomplete by
+construction, so the tail closes the gap:
 
-- **Catalog**: the worker records the pending fallback, breaks out of its loop and **drops the
-  `Stream` first** — a transcribe-cpp stream holds the model's compute lease for its whole lifetime, so a
-  one-shot run on the same model is refused until the stream is finalized or dropped. Only then does it
-  `session.run(...)` on the captured samples and emit `speech-final` with `source: "fallback"`.
-- **Parakeet**: ONNX has no such lease. The live session is cleared (`pending`, `utterance`, `reset()`) and
-  re-transcribed one-shot from the captured samples on the same session; meanwhile one-shot mic clips use
-  the separate `ONESHOT` session so they neither wait on nor disturb the stream.
+- **Parakeet**: the stream is *not* ended. The worker pads the partial chunk, adds two silence chunks to flush
+  decoder lag, and takes the live text; then it re-transcribes **only the refused stretch** and appends it,
+  emitting `source: "merged"`. That clip runs unlabeled on purpose — the diarizer restarts, so its speaker ids
+  would not line up with the stream's, and a wrong "Speaker 2:" is worse than none. Only then are `pending`,
+  `utterance` and `reset()` cleared, so the next utterance starts clean. One-shot mic clips keep using the
+  separate `ONESHOT` session so they neither wait on nor disturb the stream.
+- **Catalog**: a transcribe-cpp `Stream` holds the model's compute lease for its whole lifetime, so the worker
+  finalizes the stream (silence, `finalize()`), **keeps its text**, and drops it before any one-shot work. Only
+  after `drop(stream)` is the refused tail run on the session, and the two texts are joined as
+  `source: "merged"`.
 
-The next utterance always starts from a fresh stream. `stt-overload` increments a counter shown in the
-latency line, so a model that is too slow is visible rather than mysterious.
+When nothing was refused, `speech-final` carries `source: "live"` and no second pass happens at all.
+
+This replaced re-running the whole utterance, which cost more than the backlog it was fixing: measured on a
+40.6 s clip that refused 3.87 s of audio, the tail refill took **3.49 s** while the whole-utterance one-shot
+re-run took **48.3–123.1 s** depending on machine load ([README: measured latency](../README.md#-measured-latency-apple-m2)).
+
+`stt-overload` increments a counter shown in the latency line, so a model that is too slow is visible rather
+than mysterious.
 
 ### 3.7 Newest wins, nothing is lost
 
@@ -218,10 +240,10 @@ Events (Rust → JS):
 | `speech-start` | – | VAD began an utterance |
 | `speech-endpoint` | `capture_id, utterance_id` | you stopped speaking; live flush is queued |
 | `speech-detected` | `capture_id, utterance_id, wav_b64` | no live engine: transcribe this WAV one-shot |
-| `speech-final` | `capture_id, utterance_id, text, native_ms, source, error` | finalized utterance (`live` \| `fallback`) |
+| `speech-final` | `capture_id, utterance_id, text, native_ms, source, error` | finalized utterance (`live` \| `merged` \| `oneshot`) |
 | `stt-live` | `text` | flicker-free snapshot from a catalog stream |
 | `stt-partial` | `[{speaker, text}]` | per-speaker deltas from Parakeet |
-| `stt-overload` | `capture_id, utterance_id, engine` | audio was refused; this utterance will be re-run one-shot |
+| `stt-overload` | `capture_id, utterance_id, engine, dropped_ms, truncated` | audio was refused; that stretch is refilled at the endpoint (`source: "merged"`) |
 | `stt-error` | `string` | stream-level failure |
 | `speech-discarded` | `string` | too short to count; live buffers dropped for it |
 | `cli_agent_chunk` / `cli_agent_complete` | `request_id, …` | streamed answer, filtered by request id |
@@ -262,14 +284,25 @@ Scheduling across slots, and speculative answers, are deliberately **not** in th
 ## 8. Persistence and secrets
 
 `tauri-plugin-sql` on `sqlite:pluely.db` with versioned migrations: conversations, messages, and the
-screens/files the overlay attaches. Provider configuration lives in `localStorage`; API keys in the OS
-keychain (`tauri-plugin-keychain`). Saves are debounced (`CONVERSATION_SAVE_DEBOUNCE_MS = 500`).
+screens/files the overlay attaches. Provider configuration lives in `localStorage`. Saves are debounced
+(`CONVERSATION_SAVE_DEBOUNCE_MS = 500`).
+
+**API keys are not in the keychain.** `tauri-plugin-keychain` is initialised in `src-tauri/src/lib.rs:56` and
+never called; the provider variables — including `api_key` — are stored with the rest of the selection in
+`localStorage`, which on macOS is a plain SQLite file under
+`~/Library/WebKit/<bundle-id>/WebsiteData/.../LocalStorage/localstorage.sqlite3`, readable by anything running
+as the user (verified on this machine: the configured Groq key was recovered from that file without a prompt).
+Not encrypted at rest, not scoped to the app, and it survives an uninstall of the app data dir unless that
+directory is removed.
 
 ### 8.1 Known debt (deferred)
 
-`updateConversation` (`src/lib/database/chat-history.action.ts`) selects every message, deletes all rows
-for the conversation, and re-inserts one row at a time — a full rewrite per save, on a 500 ms debounce, and
-*not* wrapped in a transaction despite the comment. Correct today, quadratic as meetings grow. Stage 3.
+- **Move provider keys into the keychain** (or at least encrypt them with a per-install key) and overwrite the
+  existing `localStorage` entries, so a configured key is not readable as a bystander of the user account.
+  Small, self-contained, and worth doing before this build reaches anyone else's machine.
+- `updateConversation` (`src/lib/database/chat-history.action.ts`) selects every message, deletes all rows
+  for the conversation, and re-inserts one row at a time — a full rewrite per save, on a 500 ms debounce, and
+  *not* wrapped in a transaction despite the comment. Correct today, quadratic as meetings grow. Stage 3.
 
 ---
 
@@ -280,7 +313,7 @@ for the conversation, and re-inserts one row at a time — a full rewrite per sa
 | cpal audio callback | ring buffer writes | never allocates, never blocks |
 | capture task (`tokio::spawn`) | VAD, endpointing, taps | refuses audio past the 2 s gate instead of waiting |
 | Parakeet tap worker (std thread) | `SESSION`, resampler, chunking | receives on an unbounded channel whose *audio* is bounded by the gate |
-| Catalog live worker (std thread) | `Session` + `Stream` (borrow pair) | same; drops the stream before any one-shot fallback |
+| Catalog live worker (std thread) | `Session` + `Stream` (borrow pair) | same; finalizes and drops the stream before the tail refill |
 | `spawn_blocking` | one-shot transcription, model load | serialised by design |
 | `drain_in_background` | interrupted CLI turns | keeps the warm process alive |
 | tokio tasks per request | CLI slots under `slot(agent, vision).lock_owned()` | one answer per slot |
@@ -291,7 +324,7 @@ for the conversation, and re-inserts one row at a time — a full rewrite per sa
 
 | failure | behaviour |
 | --- | --- |
-| model too slow (queue saturated) | audio refused → `stt-overload` → stream ended → one-shot re-run of that utterance → fresh stream next time; counter surfaced in the UI |
+| model too slow (queue saturated) | audio refused → `stt-overload` → the refused stretch is kept → at the endpoint the live text is flushed, that stretch is re-transcribed and appended (`source: "merged"`) → counter surfaced in the UI. Parakeet's stream continues; Catalog finalizes and drops it first, releasing the compute lease |
 | stream finalize error | `speech-final` with `error` set; UI shows `Speech-to-text: …`; capture continues |
 | live engine not runnable (model missing / not streamable) | `startLive` catches and stays one-shot; nothing else changes |
 | one-shot STT fails or exceeds 30 s | the timeout's timer is cleared (no stray rejection); error shown; the next utterance proceeds normally |
@@ -315,19 +348,29 @@ What exists:
 
 - `npm test` → `tests/listen-session.test.ts` — 18 node:test cases covering every row of §3.7 and §3.8.
   `tests/` is in the tsconfig `include`, so `npm run build` type-checks the suite along with the app.
-- `src-tauri/src/queue_gate.rs` — 9 Rust unit tests: the audio-time bound and its sample-rate dependence,
+- `src-tauri/src/queue_gate.rs` — 13 Rust unit tests: the audio-time bound and its sample-rate dependence,
   refusal/recovery, sticky-then-clearing overload flag, drop counting, oversized-message safety, no
-  underflow, and a concurrent producer/consumer consistency check. Run with `cargo test --lib` in
-  `src-tauri` (needs a Rust toolchain on `PATH`).
+  underflow, a concurrent producer/consumer consistency check, and four for the refused-tail buffer (kept in
+  order at the captured rate, truncation reported, reset on take, cleared when moot). Run with
+  `cargo test --lib` in `src-tauri` (needs a Rust toolchain on `PATH`).
+- `npm run test:flow` → `tests/frontend-flow/` — the real React hook against a faked Tauri backend in Chrome:
+  ordering, cancellation, carry-over, stale-capture handling.
+- `npm run test:native` → `tests/native-listen/` — the two live workers compiled against the real models with
+  Tauri's mock runtime: one utterance, back-to-back without bleed, forced overload (bounded queue, then the
+  refused tail refilled and the text still complete), discarded noise, and "not live". macOS only, generates
+  its clips with `say`, and downloads one 50 MB model on first run.
 - Type/build gate: `npm run build` (`tsc && vite build`).
 
-Last run on this branch: **9/9 Rust tests pass** (the whole `pluely` lib compiles, 2m13s debug profile),
-**18/18 JS tests pass**, `npm run build` clean.
+Last run on this branch: **13/13 Rust tests pass** (`cargo test --lib`; the whole `pluely` lib compiles),
+**18/18 JS tests pass**, **15/15 frontend flow checks pass** (7 scenarios), `npm run build` clean (3m 23s).
 
-What is *not* covered: the Rust↔JS sequence in §3.5–3.6 — the overload/fallback ordering and the
-compute-lease release are the two things most worth an automated test, and they need a device and a slow
-model. Until then, `LOCAL_SETUP.md`'s status line stands: **live capture end to end is unverified on
-hardware.**
+What is *not* covered: a real microphone and real room audio. `tests/native-listen/` exercises the workers
+against real models and synthetic `say` clips — including the overload ordering of §3.5–3.6 and the
+compute-lease release — but the end-to-end path through `capture.rs`, a live device, and the overlay has still
+never been run on hardware by an automated test. `LOCAL_SETUP.md`'s status line stands: **live capture end to
+end is unverified on hardware.** The catalog worker's stream path is additionally unverified with the GGUF model
+installed on this machine, which reports `supports_streaming=false`; a streamable catalog model (moonshine-tiny)
+is needed to exercise it.
 
 Manual scenarios to run before releasing a Listen change:
 
@@ -346,13 +389,18 @@ Manual scenarios to run before releasing a Listen change:
 
 Staged, each its own design → plan → implementation cycle, in this order:
 
-1. **This stage (done in code, unverified on hardware)** — the Listen foundation above.
-2. **CLI scheduling** — queue-aware dispatch across the three slots, plus metrics that separate queueing
-   from model time.
+1. **This stage (done in code, unverified on hardware)** — the Listen foundation above, plus the measured
+   numbers in §2 and the README.
+2. **CLI scheduling** — queue-aware dispatch across the three slots, plus metrics that separate queueing from
+   model time. Partially in place: three persistent slots, `interrupt` instead of kill, and per-reply
+   `spawn_ms` / `ttft_ms` / `total_ms` on `cli_agent_metrics`. What is missing is deciding *which* slot is busy
+   when two utterances land close together.
 3. **Persistence** — append-only transactional writes for messages instead of whole-conversation rewrites.
 4. **Rendering** — chunk batching, isolation of the streaming subtree, lazy routes.
-5. **Speculative answers** — only if measurements after stage 2 justify starting an answer before the
-   endpoint.
+5. **Speculative answers** — the measurement that gated this stage now exists and points at the transcript, not
+   the model: on a short turn the answer's first word takes 0.75–1.4 s while the text finishes 1.37–2.8 s after
+   you stop speaking. Starting an answer from the live partial text would hide most of that drain; it also
+   risks answering a question that the finished transcript turns out not to be.
 
 Explicitly out of scope here, and the reason: speculative answering, CLI scheduling and rendering changes
 all sit *behind* the transcript, so measuring them before this foundation is honest work would be guesswork.
@@ -363,8 +411,9 @@ all sit *behind* the transcript, so measuring them before this foundation is hon
 
 - **Levels differ between the two paths.** The live stream is fed noise-gated hops at whatever level the
   device produced, while the one-shot path is fed `normalize_audio_level(samples, 0.1)`. So on quiet system
-  audio the streamed text can be worse than the one-shot text for the same words — and an overload
-  utterance (re-run one-shot from normalised samples) is not a like-for-like comparison with a streamed one.
+  audio the streamed text can be worse than the one-shot text for the same words — and the refilled stretch of
+  an overload utterance inherits that, since it is re-transcribed from the raw samples the stream was fed, not
+  from normalised ones.
   Worth measuring against real hardware; if quiet sources lose accuracy live, the fix is a gain tracked and
   smoothed across hops — normalising each hop separately would pump the level and hurt more than it helps.
 - `src/pages/app/components/completion/Input.tsx` sorts `conversationHistory` in place during render

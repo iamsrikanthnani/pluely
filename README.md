@@ -82,6 +82,40 @@ Pluely v1 is a ground-up rebuild: one translucent overlay with two modes, **Ask*
 | A fraction of Electron alternatives | No meeting bot, no participant, no trace | Global hotkeys summon it from inside any app |
 |   Minimal CPU and RAM, even live    |  Can hide from the Dock and taskbar too  |    Streaming answers, live transcription     |
 
+## ⚡ Three seconds, out loud
+
+<!-- VIDEO PLACEHOLDER: latency demo, drop it at /images/pluely-latency.gif and swap this line for an <img> -->
+
+Say a question in a meeting. Stop speaking. The answer is already typing. On this fork that round trip is
+measured on an Apple M2 against real recordings, not promised:
+
+| what you actually feel | before | now |
+|---|---|---|
+| you stop talking → the answer starts typing | 22–29 s | **3.0–3.6 s** |
+| first words appear while the sentence is still being said | never | **≈1.4 s in** |
+| you cut off a wrong answer → a new one starts | 13.2 s | **1.6 s** |
+| a 40-second monologue → a complete transcript | 54–201 s | **6.3 s** |
+| audio crossing the bridge per utterance | 1.5–4.6 MB | **0** |
+
+Four decisions bought that back:
+
+- **Nothing waits on the model.** Queued audio is capped at two seconds of speech, and when it saturates only
+  the refused stretch is re-transcribed — 3.49 s of work where re-running the utterance used to cost 48–123 s.
+- **No cold starts.** Your AI CLI stays running between questions: **0.75–1.39 s** to a first word, against
+  2.9–5.4 s for a process spawned per message and 8.8 s once the conversation history went back with it.
+- **No punishing cancellations.** Interrupting an unwanted answer stops it in 0.08–0.42 s and keeps its memory,
+  so the next reply costs 1.6 s instead of a 13-second rebuild. Nothing spoken is ever dropped.
+- **No round trips.** Endpointing, flushing and ordering happen in Rust, in order, on one clock. The base64 WAV
+  that used to ride across the bridge is gone from the live path: 180–348 ms of encoding, ~250 ms of event,
+  21–34 ms of decoding, per utterance.
+
+All of it on your machine, on open models, with your own keys. For comparison, the fully cloud route (Groq
+Whisper for speech, Groq `gpt-oss-20b` for answers) finishes a short turn in ≈1.5 s — about 1.3 s quicker than
+local, and it uploads every word said in the room to get there, showing nothing until it is done. Local streams
+words as they are heard and never sends the audio.
+
+Method, per-stage numbers, and the honest error bars: [measured latency](#-measured-latency-apple-m2).
+
 ## 💬 Ask mode
 
 <img src="/images/pluely-v1-ask.gif" alt="Ask mode: attach a screenshot of an error, ask what's breaking, get a streamed answer with follow-up suggestions" width="100%" />
@@ -98,8 +132,9 @@ In this fork the pipeline underneath that is one native flow, not an effect loop
 speech, feeds **only the speech hops** (plus pre-roll) to a local streaming model, and flushes each utterance
 **in order, in Rust, at the endpoint** — so the final text of an utterance never races the next utterance's
 audio, and no base64 WAV crosses the bridge on the live path. Queued audio is bounded to ~2 seconds, so a slow
-model cannot stall capture or fall behind forever; when the queue saturates, the stream is ended first and that
-utterance is re-run one-shot. The UI registers its listeners once for the life of the session, identifies every
+model cannot stall capture or fall behind forever; when the queue saturates, only the refused stretch is
+re-transcribed at the endpoint and stitched onto the live text. The UI registers its listeners once for the
+life of the session, identifies every
 event by `(capture, utterance)`, always answers the newest finalized utterance, and folds anything left unanswered
 — including your own words when an answer is cancelled — into the next request instead of dropping it. Latency is
 reported from one anchor: the moment you stopped speaking.
@@ -127,8 +162,8 @@ events going the other. Timing-critical work is native; policy and presentation 
  CoreAudio tap / WASAPI / Pulse monitor + mic   (cpal → ring buffer → Stream<f32>)
         │
         ▼
- VAD + endpointing ── speech hops only ──►  live STT workers        one-shot fallback
-        │ Parakeet multitalker (ONNX)      └─ bounded by 2 s of audio ─┘
+ VAD + endpointing ── speech hops only ──►  live STT workers        refused tail kept
+        │ Parakeet multitalker (ONNX)      └─ bounded by 2 s of audio ─┘ └► refilled at endpoint
         │ catalog GGUF (transcribe-cpp)
         ▼
  speech-endpoint · speech-detected · speech-final  (each tagged capture_id / utterance_id)
@@ -143,7 +178,7 @@ events going the other. Timing-critical work is native; policy and presentation 
 The five rules that keep it fast and honest:
 
 1. **Never block capture.** Audio admission is counted in milliseconds, not messages; past 2 s, new audio is
-   refused and that utterance is re-transcribed one-shot instead.
+   refused, kept aside, and re-transcribed at the endpoint — the refused stretch only, never the whole utterance.
 2. **Order by construction.** A flush is queued behind its own audio on the same worker channel; one-shot
    transcriptions are serialised per capture.
 3. **One listener set, one session object.** No re-subscribing mid-call, so no event can fall in a gap.
@@ -152,6 +187,51 @@ The five rules that keep it fast and honest:
 
 Deep reference — modules, event/command contract, concurrency map, error table, deferred stages:
 **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
+
+### ⏱ Measured latency (Apple M2)
+
+Two real recordings were replayed at true pace through the paced path — a 13.7 s spoken question and a 40.6 s
+monologue — and everything is timed **from the moment speech ends**. These are numbers a run printed, not
+estimates; the one derived figure is marked.
+
+**Speech → final text**
+
+| engine | 13.7 s turn | 40.6 s turn | live words while speaking |
+|---|---|---|---|
+| Parakeet multitalker, as it works now | ≈ 2.2 s — 1.6 s still queued at the endpoint, 1.37 s drained after it, ≈ 0.9 s tail fill\* | **6.3 s** — 2.78 s drained + 3.49 s to refill the 3.87 s it refused | first text at 1.35–1.62 s |
+| Parakeet multitalker, before the fix | ≈ 13–20 s — 5.8 s drained, then the whole utterance re-run (7.2–14.2 s) | 54–201 s — 5.3–78.3 s drained + 48.3–123.1 s re-run | yes |
+| Groq `whisper-large-v3-turbo`, for reference | 0.99 s | 1.46–2.37 s | no |
+
+\*scaled from the measured fill rate (3868 ms of refused audio took 3494 ms). The cloud column includes
+uploading 1.21 MB / 3.59 MB, needs a network, and shows nothing until it is finished. The bound that made the
+second row possible did its job — the remedy was what cost too much, which is why it now refills the gap
+instead of replaying the utterance.
+
+**Text → first word of the answer** (`claude` 2.1.326, the exact flags `cli_agent.rs` passes)
+
+| path | first word |
+|---|---|
+| warm process, turn appended | **0.75–1.39 s** |
+| cold: process spawned per message | 2.88–5.42 s |
+| cold, with the 5-exchange history pasted into the prompt | 8.81 s |
+| `interrupt` an unwanted answer → next reply, memory intact | 0.08–0.42 s to stop, **1.63 s** to the next first word |
+| kill + respawn instead, memory lost | 13.2 s |
+| `/clear` to start a new conversation | 0.58 s |
+| Groq API, kept-alive connection | **0.46–0.64 s** |
+| Groq API, brand-new connection | 0.66–1.55 s (~0.25 s of it is DNS + TLS) |
+
+**You stop speaking → first word, one-question turn:** ≈ 3.0–3.6 s local STT + warm CLI · ≈ 2.7–2.8 s local
+STT + Groq answer · ≈ 1.5 s fully cloud · **≈ 22–29 s** on the pre-fix pipeline.
+
+Also measured, and now absent from the live path: the base64 WAV round trip cost 180–348 ms to encode, ~250 ms
+to carry in an event, and 21–34 ms to decode in the page — for 1.54–4.56 MB per utterance.
+
+**How to read these.** Answer-side numbers were taken on a machine running three other CLI sessions, so warm
+and cold absolutes are upper bounds: one fully warm turn came in at 17.6 s while a later turn, after 45 s idle,
+took 2.97 s — that points at upstream queueing, not process state. Warm-vs-cold *gaps* are the reliable part.
+Groq numbers are two passes each. Shortening the history window did not move Groq's first word at all
+(5 exchanges: 0.73–0.75 s, 25 exchanges: 0.72–0.79 s) — it matters on the CLI path, where a fresh process
+re-reads the whole prompt.
 
 Check your work before committing:
 
