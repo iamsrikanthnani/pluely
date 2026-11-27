@@ -3,9 +3,11 @@
 //! The capture loop must never block or let a slow speech model fall further and further behind.
 //! The bound is measured in MILLISECONDS OF AUDIO (not message count: messages differ in size and
 //! devices run at 44.1 or 48 kHz). When the queue holds too much audio, new audio is refused and the
-//! utterance is flagged, so it can be transcribed one-shot from the captured samples instead.
+//! utterance is flagged; the refused hops go to [`Refused`] so the engine can re-transcribe just that
+//! stretch at the endpoint rather than the whole utterance.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 pub struct QueueGate {
     queued_ms: AtomicU64,
@@ -62,12 +64,77 @@ impl QueueGate {
         self.overloaded.store(false, Ordering::Release);
     }
 
+    #[allow(dead_code)] // used by the tests
     pub fn queued_ms(&self) -> u64 {
         self.queued_ms.load(Ordering::Acquire)
     }
 
+    #[allow(dead_code)] // used by the tests
     pub fn dropped_total(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+/// Audio a [`QueueGate`] refused, kept in arrival order so an engine can re-transcribe just the missing
+/// stretch at the endpoint instead of the whole utterance. Re-running an entire utterance one-shot costs
+/// about as much as listening to it, so the tail has to be bounded: once `max_ms` of refused audio is
+/// kept, further refusals are lost for real and `truncated` says so.
+pub struct Refused {
+    kept: Mutex<Vec<f32>>,
+    rate: AtomicU32,
+    truncated: AtomicBool,
+    max_ms: u64,
+}
+
+/// What [`Refused::take`] hands back.
+pub struct RefusedTail {
+    pub samples: Vec<f32>,
+    /// The device rate `samples` were captured at (0 when there are none).
+    pub sample_rate: u32,
+    /// The gate refused more audio than this buffer could hold.
+    pub truncated: bool,
+}
+
+impl Refused {
+    pub const fn new(max_ms: u64) -> Self {
+        Refused {
+            kept: Mutex::new(Vec::new()),
+            rate: AtomicU32::new(0),
+            truncated: AtomicBool::new(false),
+            max_ms,
+        }
+    }
+
+    /// Hand the capture loop's rejected hop here. Bounded, so it can never grow with how far behind
+    /// the model falls.
+    pub fn push(&self, samples: &[f32], sample_rate: u32) {
+        let Ok(mut kept) = self.kept.lock() else { return };
+        if kept.is_empty() {
+            self.rate.store(sample_rate.max(1), Ordering::Relaxed);
+        }
+        let rate = self.rate.load(Ordering::Relaxed).max(1) as u64;
+        if (kept.len() as u64 * 1000) / rate >= self.max_ms {
+            self.truncated.store(true, Ordering::Relaxed);
+            return;
+        }
+        kept.extend_from_slice(samples);
+    }
+
+    /// The kept audio (empty when nothing was refused) and a fresh buffer for the next utterance.
+    pub fn take(&self) -> RefusedTail {
+        let samples = self
+            .kept
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        let sample_rate = self.rate.swap(0, Ordering::Relaxed);
+        let truncated = self.truncated.swap(false, Ordering::Relaxed);
+        RefusedTail { samples, sample_rate, truncated }
+    }
+
+    /// Nothing to recover: an utterance was discarded or a stream restarted.
+    pub fn clear(&self) {
+        let _ = self.take();
     }
 }
 
@@ -180,5 +247,56 @@ mod tests {
         let taken = consumer.join().unwrap();
         assert_eq!(taken, admitted.load(Ordering::Relaxed), "everything admitted is consumed once");
         assert_eq!(G.queued_ms(), 0, "queue drains to zero: no leaked or double-counted audio");
+    }
+
+    #[test]
+    fn refused_hops_are_kept_in_order_at_the_captured_rate() {
+        let g = QueueGate::new(50);
+        let r = Refused::new(30_000);
+        let mut admitted = 0;
+        while g.admit(HOP, 44100).is_some() {
+            admitted += 1;
+        }
+        assert!(admitted > 0, "the gate is not empty by construction");
+        for _ in 0..3 {
+            r.push(&[1.0f32; HOP], 44100);
+        }
+        let tail = r.take();
+        assert_eq!(tail.samples.len(), HOP * 3, "every refused hop is kept");
+        assert_eq!(tail.sample_rate, 44100);
+        assert!(!tail.truncated);
+        assert_eq!(tail.samples[0], 1.0, "arrival order, not reverse");
+    }
+
+    #[test]
+    fn refusing_more_than_the_buffer_holds_reports_it_as_truncated() {
+        // 200 ms of kept audio; a hop is ~23 ms at 44.1 kHz, so ~9 fit and the rest are lost.
+        let r = Refused::new(200);
+        for _ in 0..40 {
+            r.push(&[1.0f32; HOP], 44100);
+        }
+        let tail = r.take();
+        let kept_ms = tail.samples.len() as u64 * 1000 / 44100;
+        assert!((190..=240).contains(&kept_ms), "bounded near the cap, got {kept_ms} ms");
+        assert!(tail.truncated, "the caller must be told audio was really lost");
+    }
+
+    #[test]
+    fn taking_resets_so_the_next_utterance_starts_clean() {
+        let r = Refused::new(30_000);
+        r.push(&[1.0f32; HOP], 48000);
+        assert_eq!(r.take().sample_rate, 48000);
+        assert!(r.take().samples.is_empty(), "nothing carried over from the previous utterance");
+        r.push(&[2.0f32; HOP], 16000);
+        let again = r.take();
+        assert_eq!((again.samples.len(), again.sample_rate), (HOP, 16000), "rate follows the new utterance");
+    }
+
+    #[test]
+    fn clear_discards_a_tail_that_no_longer_needs_recovering() {
+        let r = Refused::new(30_000);
+        r.push(&[1.0f32; HOP], 44100);
+        r.clear();
+        assert!(r.take().samples.is_empty());
     }
 }

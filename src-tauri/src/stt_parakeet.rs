@@ -3,7 +3,7 @@
 //! Models live in `<app_data>/models/parakeet-multitalker/`. The ASR files are an int8 ONNX
 //! export of NVIDIA's model; the Nemotron-3 (Sortformer v3) diarization model is also required.
 
-use crate::queue_gate::QueueGate;
+use crate::queue_gate::{QueueGate, Refused, RefusedTail};
 use crate::stt_local::{download_file, emit_final, wav_to_16k_mono, Resampler, SpeechFinal};
 use base64::{engine::general_purpose, Engine as _};
 use once_cell::sync::Lazy;
@@ -197,15 +197,18 @@ fn process_pending(app: &AppHandle, session: &mut Session) -> Result<(), String>
 // ---- Live tap: the audio capture loop pushes mono samples here (non-blocking) ----
 
 /// About 2 s of audio may wait for the model. Beyond that new audio is refused (the capture loop never
-/// blocks) and the utterance is re-transcribed one-shot from its captured samples at the endpoint.
+/// blocks), kept in `REFUSED`, and re-transcribed at the endpoint as a gap fill.
 static GATE: QueueGate = QueueGate::new(2000);
+/// The refused stretch of the utterance in progress. Utterances are capped at 30 s upstream, so this
+/// bound never truncates a normal one; it only stops a pathological backlog.
+static REFUSED: Refused = Refused::new(30_000);
 static LABEL_SPEAKERS: AtomicBool = AtomicBool::new(false);
 
 enum TapMsg {
     Audio { samples: Vec<f32>, sample_rate: u32, ms: u64 },
     /// End of an utterance, queued behind all of its audio so it is always processed in order.
-    /// `samples` is present only when audio was refused (overload) and a one-shot re-run is needed.
-    Flush { capture_id: u64, utterance_id: u64, samples: Option<Vec<f32>>, sample_rate: u32, at: Instant },
+    /// `tail` is the stretch of this utterance the gate refused, present only when there was one.
+    Flush { capture_id: u64, utterance_id: u64, tail: Option<RefusedTail>, at: Instant },
     /// The utterance was too short to count: drop what was buffered for it.
     Discard,
 }
@@ -218,7 +221,10 @@ pub fn tap_audio(mono: &[f32], sample_rate: u32) {
     if !TAP_ACTIVE.load(Ordering::Relaxed) {
         return;
     }
-    let Some(ms) = GATE.admit(mono.len(), sample_rate) else { return };
+    let Some(ms) = GATE.admit(mono.len(), sample_rate) else {
+        REFUSED.push(mono, sample_rate);
+        return;
+    };
     let sent = TAP
         .lock()
         .ok()
@@ -232,24 +238,23 @@ pub fn tap_audio(mono: &[f32], sample_rate: u32) {
 /// End of an utterance: if this engine is streaming, queue its flush (in order, right behind the audio)
 /// and return true; the final text arrives as a `speech-final` event. Returns false when this engine
 /// is not live, so the caller falls back to the one-shot path.
-pub fn try_flush(app: &AppHandle, capture_id: u64, utterance_id: u64, samples: &[f32], sample_rate: u32, at: Instant) -> bool {
+pub fn try_flush(app: &AppHandle, capture_id: u64, utterance_id: u64, at: Instant) -> bool {
     if !TAP_ACTIVE.load(Ordering::Relaxed) {
         return false;
     }
     let overloaded = GATE.take_overload();
-    if overloaded {
-        let _ = app.emit("stt-overload", serde_json::json!({ "capture_id": capture_id, "utterance_id": utterance_id, "engine": "parakeet" }));
+    let tail = REFUSED.take();
+    let tail = (overloaded && !tail.samples.is_empty() && tail.sample_rate > 0).then_some(tail);
+    if let Some(t) = &tail {
+        let ms = (t.samples.len() as u64 * 1000) / t.sample_rate as u64;
+        let _ = app.emit(
+            "stt-overload",
+            serde_json::json!({ "capture_id": capture_id, "utterance_id": utterance_id, "engine": "parakeet", "dropped_ms": ms, "truncated": t.truncated }),
+        );
     }
-    let msg = TapMsg::Flush {
-        capture_id,
-        utterance_id,
-        samples: overloaded.then(|| samples.to_vec()),
-        sample_rate,
-        at,
-    };
     TAP.lock()
         .ok()
-        .and_then(|g| g.as_ref().map(|tx| tx.send(msg).is_ok()))
+        .and_then(|g| g.as_ref().map(|tx| tx.send(TapMsg::Flush { capture_id, utterance_id, tail, at }).is_ok()))
         .unwrap_or(false)
 }
 
@@ -259,11 +264,19 @@ pub fn discard() {
         return;
     }
     GATE.take_overload(); // its refused audio, if any, is moot now
+    REFUSED.clear();
     if let Ok(g) = TAP.lock() {
         if let Some(tx) = g.as_ref() {
             let _ = tx.send(TapMsg::Discard);
         }
     }
+}
+
+/// The stream continues across utterances, so a later one can open with the previous sentence's
+/// full stop (". Hello"). Drop leading punctuation and spaces.
+fn clean_lead(s: &str) -> String {
+    s.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '-' | '…'))
+        .to_string()
 }
 
 /// Text of one utterance from per-speaker deltas ("Speaker N:" labels only when asked and >1 voice).
@@ -282,23 +295,14 @@ fn utterance_text(parts: Vec<SpeakerText>, label: bool) -> String {
 }
 
 /// Finish one utterance on the worker thread: its audio has all been processed (same queue, in order).
-fn finish_utterance(app: &AppHandle, fallback: Option<Vec<f32>>, sample_rate: u32) -> Result<(String, &'static str), String> {
+/// When the gate refused a stretch of it, that stretch alone is re-transcribed and appended — running
+/// the whole utterance again costs about as much as listening to it did.
+fn finish_utterance(app: &AppHandle, tail: Option<RefusedTail>) -> Result<(String, &'static str, Option<String>), String> {
     let mut guard = SESSION.lock().map_err(|_| "STT state poisoned".to_string())?;
     let session = guard.as_mut().filter(|s| s.streaming).ok_or("Live stream stopped")?;
     let label = LABEL_SPEAKERS.load(Ordering::Relaxed);
-    if let Some(samples) = fallback {
-        // Audio was dropped, so the stream's text for this utterance is incomplete: discard it and
-        // transcribe the captured samples one-shot (this also resets the stream for the next utterance).
-        session.pending.clear();
-        session.utterance.clear();
-        let pcm = Resampler::new().push(&samples, sample_rate);
-        let out = session
-            .asr
-            .transcribe_audio_multitalker(&pcm)
-            .map_err(|e| format!("Transcription failed: {}", e))?;
-        return Ok((join_speakers(&out, label), "fallback"));
-    }
-    // Pad out the partial chunk, then add enough silence to flush the decoder lag.
+    // Pad out the partial chunk, then add enough silence to flush the decoder lag, so the words this
+    // engine did hear are complete whether or not a gap follows them.
     let chunk = session.asr.chunk_audio_samples();
     let rem = session.pending.len() % chunk;
     if rem != 0 {
@@ -306,7 +310,31 @@ fn finish_utterance(app: &AppHandle, fallback: Option<Vec<f32>>, sample_rate: u3
     }
     session.pending.extend(std::iter::repeat(0.0f32).take(chunk * 2));
     process_pending(app, session)?;
-    Ok((utterance_text(std::mem::take(&mut session.utterance), label), "live"))
+    let live = clean_lead(&utterance_text(std::mem::take(&mut session.utterance), label));
+    let Some(tail) = tail else {
+        return Ok((live, "live", None));
+    };
+    let pcm = Resampler::new().push(&tail.samples, tail.sample_rate);
+    let gap = match session.asr.transcribe_audio_multitalker(&pcm) {
+        // Unlabeled on purpose: the diarizer restarts for this clip, so its speaker ids do not line up
+        // with the stream's, and a wrong "Speaker 2:" is worse than none.
+        Ok(out) => clean_lead(&join_speakers(&out, false)),
+        Err(e) => {
+            // The live text is still worth delivering; only the gap is missing.
+            return Ok((live, "live", Some(format!("Could not refill the dropped stretch: {e}"))));
+        }
+    };
+    // The one-shot run leaves the stream mid-utterance; start the next one from a clean slate.
+    session.pending.clear();
+    session.utterance.clear();
+    session.asr.reset();
+    let source = if live.is_empty() || gap.is_empty() { "live" } else { "merged" };
+    let text = match (live.is_empty(), gap.is_empty()) {
+        (true, _) => gap,
+        (_, true) => live,
+        _ => format!("{live} {gap}"),
+    };
+    Ok((text, source, None))
 }
 
 fn spawn_tap_worker(app: AppHandle) {
@@ -340,10 +368,9 @@ fn spawn_tap_worker(app: AppHandle) {
                         }
                     }
                 }
-                TapMsg::Flush { capture_id, utterance_id, samples, sample_rate, at } => {
-                    let result = finish_utterance(&app, samples, sample_rate);
-                    let (text, source, error) = match result {
-                        Ok((t, src)) => (t, src, None),
+                TapMsg::Flush { capture_id, utterance_id, tail, at } => {
+                    let (text, source, error) = match finish_utterance(&app, tail) {
+                        Ok(v) => v,
                         Err(e) => (String::new(), "live", Some(e)),
                     };
                     emit_final(&app, SpeechFinal { capture_id, utterance_id, text, native_ms: at.elapsed().as_millis() as u64, source, error });
@@ -359,6 +386,7 @@ fn spawn_tap_worker(app: AppHandle) {
 pub async fn local_parakeet_stream_start(app: AppHandle, label_speakers: Option<bool>) -> Result<(), String> {
     LABEL_SPEAKERS.store(label_speakers.unwrap_or(false), Ordering::Relaxed);
     GATE.reset();
+    REFUSED.clear();
     tokio::task::spawn_blocking(move || {
         let mut guard = SESSION.lock().map_err(|_| "STT state poisoned".to_string())?;
         let mut session = match guard.take() {
@@ -415,6 +443,7 @@ pub async fn local_parakeet_stream_stop(
 ) -> Result<String, String> {
     TAP_ACTIVE.store(false, Ordering::Relaxed);
     GATE.reset();
+    REFUSED.clear();
     *TAP.lock().map_err(|_| "tap poisoned".to_string())? = None; // ends the worker thread
     tokio::task::spawn_blocking(move || {
         let mut guard = SESSION.lock().map_err(|_| "STT state poisoned".to_string())?;

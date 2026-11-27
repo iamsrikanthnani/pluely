@@ -382,8 +382,8 @@ fn finish_utterance(app: &AppHandle, capture_id: u64, utterance_id: u64, samples
         serde_json::json!({ "capture_id": capture_id, "utterance_id": utterance_id }),
     );
     let normalized = normalize_audio_level(samples, 0.1);
-    if crate::stt_parakeet::try_flush(app, capture_id, utterance_id, &normalized, sr, at)
-        || crate::stt_catalog::try_flush(app, capture_id, utterance_id, &normalized, sr, at)
+    if crate::stt_parakeet::try_flush(app, capture_id, utterance_id, at)
+        || crate::stt_catalog::try_flush(app, capture_id, utterance_id, at)
     {
         return; // live path: no audio is sent to the UI
     }

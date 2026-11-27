@@ -351,7 +351,7 @@ export const SystemAudio = (props: useSystemAudioType) => {
                     ⏱ after you stopped: text {latency.stt_ms != null ? `${Math.round(latency.stt_ms)} ms` : "–"} · first word{" "}
                     {latency.first_ms != null ? `${Math.round((latency.stt_ms ?? 0) + latency.first_ms)} ms` : "–"} · answer done{" "}
                     {Math.round((latency.stt_ms ?? 0) + latency.total_ms)} ms
-                    {overloads > 0 && ` · speech engine fell behind ${overloads}× (re-transcribed)`}
+                    {overloads > 0 && ` · speech engine fell behind ${overloads}× (dropped audio refilled)`}
                   </p>
                 )}
 

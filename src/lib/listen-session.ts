@@ -8,7 +8,8 @@ export interface Final {
   captureId: number;
   utteranceId: number;
   text: string;
-  source: "live" | "fallback" | "oneshot";
+  /** "live" (the stream's own text), "merged" (live text plus a refill of dropped audio), or a one-shot run */
+  source: "live" | "merged" | "oneshot";
   /** end of speech -> this text, in ms (native clock for live, JS clock for one-shot) */
   ms?: number;
   error?: string | null;

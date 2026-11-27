@@ -151,7 +151,8 @@ pub struct SpeechFinal {
     pub text: String,
     /// Time from the end of speech to this text, measured on one clock (native).
     pub native_ms: u64,
-    /// "live" (the stream's own text) or "fallback" (re-transcribed one-shot after an overload)
+    /// "live" (the stream's own text) or "merged" (live text with the refused stretch refilled after an
+    /// overload). Only the refused audio is re-run, never the whole utterance.
     pub source: &'static str,
     pub error: Option<String>,
 }

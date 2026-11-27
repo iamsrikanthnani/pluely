@@ -358,7 +358,7 @@ export function useSystemAudio() {
   const sessionRef = useRef(new ListenSession());
   const sttChainRef = useRef<Promise<void>>(Promise.resolve()); // one-shot transcriptions run one at a time, in order
   const [overloads, setOverloads] = useState(0);
-  type FinalPayload = { capture_id: number; utterance_id: number; text: string; native_ms: number; source: "live" | "fallback"; error?: string | null };
+  type FinalPayload = { capture_id: number; utterance_id: number; text: string; native_ms: number; source: "live" | "merged"; error?: string | null };
   type DetectedPayload = { capture_id: number; utterance_id: number; wav_b64: string };
   const ctlRef = useRef<{ onFinal: (f: Final) => void; onDetected: (p: DetectedPayload) => void }>({
     onFinal: () => {},

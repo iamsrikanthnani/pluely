@@ -201,8 +201,13 @@ pub fn run() {
     }
 
     builder
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app, event| {
+            if let tauri::RunEvent::Exit = event {
+                stt_catalog::shutdown();
+            }
+        });
 }
 
 #[cfg(target_os = "macos")]
