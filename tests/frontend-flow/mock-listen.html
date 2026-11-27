@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en"><head><meta charset="UTF-8" /><title>mock</title>
+<script>
+  // Test harness only: fake Tauri backend so the real React hook can be driven by scripted events.
+  const q = new URLSearchParams(location.search);
+  history.replaceState({}, '', '/');
+  localStorage.clear();
+  const oneshot = q.get('stt') === 'oneshot';
+  localStorage.setItem('curl_selected_ai_provider', JSON.stringify({ provider: 'claude-code-cli', variables: { model: 'haiku' } }));
+  localStorage.setItem('curl_selected_stt_provider', JSON.stringify(oneshot
+    ? { provider: 'openai-whisper', variables: { api_key: 'x', model: 'whisper-1' } }
+    : { provider: 'local-models', variables: { MODEL: 'parakeet-tdt_ctc-110m|Q8_0' } }));
+  window.__calls = []; window.__cancels = []; window.__cancelled = new Set(); window.__n = {}; window.__capSeq = 0;
+  let cb = 0; const cbs = {}; const listeners = {};
+  window.__emit = (event, payload) => { window.__n[event] = Math.max(window.__n[event] || 0, (listeners[event] || []).length); (listeners[event] || []).slice().forEach((id) => cbs[id] && cbs[id]({ event, id, payload })); };
+  const H = {
+    'plugin:event|listen': (a) => { (listeners[a.event] = listeners[a.event] || []).push(a.handler); return a.handler; },
+    'plugin:event|unlisten': () => null, get_app_version: () => '1.1.0', check_system_audio_access: () => true,
+    start_system_audio_capture: () => ++window.__capSeq,
+    cli_agent_state: () => ({ state: 'ready', model: 'haiku', uptime_s: 20, idle_s: 1 }), stt_catalog_list: () => [],
+    cli_agent_cancel: (a) => { if (a.requestId) { window.__cancelled.add(a.requestId); window.__cancels.push(a.requestId); } return null; },
+    cli_agent_stream: async (a) => {
+      const rid = a.requestId; window.__calls.push({ m: a.userMessage, rid });
+      const reply = 'ans:' + a.userMessage.replace(/\n/g, ' ');
+      await new Promise((res) => { let i = 0; const iv = setInterval(() => {
+        const piece = reply.slice(i * 4, (i + 1) * 4);
+        if (window.__cancelled.has(rid) || !piece) { clearInterval(iv); window.__emit('cli_agent_complete', { agent: a.agent, request_id: rid }); return res(); }
+        window.__emit('cli_agent_chunk', { agent: a.agent, request_id: rid, text: piece }); i++; }, 130); });
+      return null;
+    },
+  };
+  // one-shot cloud speech-to-text: the fake audio is text "SAY:<words>|DELAY:<ms>"
+  const realFetch = window.fetch.bind(window);
+  window.fetch = async (url, init) => {
+    if (String(url).includes('audio/transcriptions')) {
+      const f = init && init.body && init.body.get && init.body.get('file');
+      const t = f ? await f.text() : '';
+      const say = (t.match(/SAY:([^|]*)/) || [])[1] || ''; const delay = Number((t.match(/DELAY:(\d+)/) || [])[1] || 0);
+      await new Promise((r) => setTimeout(r, delay));
+      return new Response(JSON.stringify({ text: say }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return realFetch(url, init);
+  };
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: (event, id) => { listeners[event] = (listeners[event] || []).filter((x) => x !== id); delete cbs[id]; } };
+  window.__TAURI_INTERNALS__ = {
+    transformCallback: (f) => { const id = ++cb; cbs[id] = f; return id; }, unregisterCallback: (id) => { delete cbs[id]; }, convertFileSrc: (p) => p,
+    metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main', windowLabel: 'main' } },
+    invoke: async (cmd, args) => { const h = H[cmd]; if (h) return h(args || {}); return null; },
+  };
+  // the script: [[ms, action, ...], ...]
+  const script = JSON.parse(q.get('s') || '[]');
+  const fire = ([ms, a, ...r]) => setTimeout(() => {
+    if (a === 'toggle') window.__emit('toggle-system-audio', {});
+    else if (a === 'final') window.__emit('speech-final', { capture_id: r[0], utterance_id: r[1], text: r[2], native_ms: 120, source: 'live', error: null });
+    else if (a === 'detected') window.__emit('speech-detected', { capture_id: r[0], utterance_id: r[1], wav_b64: btoa(r[2]) });
+  }, ms);
+  const report = () => {
+    document.title = JSON.stringify({ calls: window.__calls.map((c) => c.m), cancels: window.__cancels.length, listeners: window.__n, text: document.body.innerText.replace(/\s+/g, ' ').slice(0, 700) });
+  };
+  // Fire only once the app has mounted and subscribed. A fixed timer raced React: an emit landing on
+  // zero listeners meant capture never started, so every later utterance was ignored and the scenario
+  // recorded no requests at all. Bounded, so a real wiring regression still reports instead of hanging.
+  const want = ['toggle-system-audio'];
+  script.forEach(([, a]) => { if (a === 'final') want.push('speech-final'); if (a === 'detected') want.push('speech-detected'); });
+  let waited = 0;
+  const poll = setInterval(() => {
+    waited += 25;
+    if (want.some((e) => !(listeners[e] || []).length) && waited < 15000) return;
+    clearInterval(poll);
+    script.forEach(fire);
+    setTimeout(report, (script.length ? Math.max(...script.map((x) => x[0])) : 0) + 4000);
+  }, 25);
+</script></head>
+<body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>

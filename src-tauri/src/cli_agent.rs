@@ -480,7 +480,7 @@ fn compact_in_background(agent: Agent, mut g: tokio::sync::OwnedMutexGuard<Optio
 /// Stop a cancelled turn without losing the warm process: send the CLI's `interrupt` control
 /// request (the turn ends in ~30 ms, verified) and swallow what is left in the background. Killing
 /// the process instead would make the next reply pay a 3-30 s cold start.
-fn drain_in_background(mut g: tokio::sync::OwnedMutexGuard<Option<Live>>, user_message: String) {
+fn drain_in_background(mut g: tokio::sync::OwnedMutexGuard<Option<Live>>) {
     tokio::spawn(async move {
         if let Some(live) = g.as_mut() {
             let ctl = serde_json::json!({
@@ -491,15 +491,12 @@ fn drain_in_background(mut g: tokio::sync::OwnedMutexGuard<Option<Live>>, user_m
             let _ = live.stdin.write_all(format!("{ctl}\n").as_bytes()).await;
             let _ = live.stdin.flush().await;
         }
-        let mut text = String::new();
         let ok = loop {
             let Some(live) = g.as_mut() else { break false };
             match tokio::time::timeout(Duration::from_secs(60), live.rx.recv()).await {
                 Ok(Some(line)) => {
                     let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-                    if let Some(t) = text_delta(&v) {
-                        text.push_str(t);
-                    } else if v["type"] == "result" {
+                    if v["type"] == "result" {
                         break true;
                     }
                 }
@@ -507,9 +504,11 @@ fn drain_in_background(mut g: tokio::sync::OwnedMutexGuard<Option<Live>>, user_m
             }
         };
         if ok {
+            // The model still REMEMBERS the interrupted turn, but it is deliberately NOT added to
+            // `transcript`. The transcript mirrors what the app's history contains, and a cancelled
+            // answer is never saved there; recording it here would make the next "same conversation"
+            // check fail and cost a /clear plus a context re-send on the critical path.
             if let Some(live) = g.as_mut() {
-                live.transcript.push(("user".into(), user_message));
-                live.transcript.push(("assistant".into(), text));
                 live.last_used = Instant::now();
             }
         } else if let Some(l) = g.take() {
@@ -610,7 +609,7 @@ async fn persistent_request(
         tokio::select! {
             _ = &mut *cancel_rx => {
                 // Keep the warm process: let this turn finish quietly in the background.
-                drain_in_background(g, user_message);
+                drain_in_background(g);
                 return Ok(());
             }
             line = tokio::time::timeout(Duration::from_secs(180), live.rx.recv()) => {

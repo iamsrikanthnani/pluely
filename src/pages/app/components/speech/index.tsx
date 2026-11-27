@@ -39,6 +39,7 @@ export const SystemAudio = (props: useSystemAudioType) => {
     liveTranscript,
     latency,
     dismissReply,
+    overloads,
     myVoice,
     setMyVoice,
     myVoiceLines,
@@ -346,10 +347,11 @@ export const SystemAudio = (props: useSystemAudioType) => {
                   <p className="text-[10px] text-muted-foreground/70">⏱ waiting for the first word…</p>
                 )}
                 {latency && !isAIProcessing && (
-                  <p className="text-[10px] text-muted-foreground/70" title="Time from the end of your speech to the answer">
-                    ⏱ speech→text {latency.stt_ms != null ? `${Math.round(latency.stt_ms)} ms` : "–"} · first word{" "}
-                    {latency.first_ms != null ? `${Math.round(latency.first_ms)} ms` : "–"} · answer done{" "}
-                    {Math.round(latency.total_ms)} ms
+                  <p className="text-[10px] text-muted-foreground/70" title="Everything is counted from the moment you stopped speaking">
+                    ⏱ after you stopped: text {latency.stt_ms != null ? `${Math.round(latency.stt_ms)} ms` : "–"} · first word{" "}
+                    {latency.first_ms != null ? `${Math.round((latency.stt_ms ?? 0) + latency.first_ms)} ms` : "–"} · answer done{" "}
+                    {Math.round((latency.stt_ms ?? 0) + latency.total_ms)} ms
+                    {overloads > 0 && ` · speech engine fell behind ${overloads}× (dropped audio refilled)`}
                   </p>
                 )}
 

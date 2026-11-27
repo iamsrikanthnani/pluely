@@ -107,3 +107,56 @@ pub(crate) fn wav_to_16k_mono(bytes: &[u8]) -> Result<Vec<f32>, String> {
     Ok(out)
 }
 
+
+
+/// Streaming linear resampler to 16 kHz. Carries its phase across calls so consecutive chunks join
+/// seamlessly; also usable one-shot (`Resampler::new().push(whole_buffer, rate)`).
+pub struct Resampler {
+    pos: f64,
+    last: f32,
+}
+
+impl Resampler {
+    pub fn new() -> Self {
+        Resampler { pos: 0.0, last: 0.0 }
+    }
+
+    pub fn push(&mut self, input: &[f32], sample_rate: u32) -> Vec<f32> {
+        if sample_rate == 16000 {
+            return input.to_vec();
+        }
+        let ratio = sample_rate as f64 / 16000.0;
+        let mut out = Vec::with_capacity((input.len() as f64 / ratio) as usize + 1);
+        while self.pos < input.len() as f64 {
+            let i = self.pos as usize;
+            let a = if i == 0 { self.last } else { input[i - 1] };
+            let b = input[i];
+            out.push(a + (b - a) * (self.pos - i as f64) as f32);
+            self.pos += ratio;
+        }
+        self.pos -= input.len() as f64;
+        if let Some(l) = input.last() {
+            self.last = *l;
+        }
+        out
+    }
+}
+
+/// The finished text of one utterance. `capture_id` and `utterance_id` let the UI discard anything
+/// that belongs to an older capture and keep answers in order.
+#[derive(Serialize, Clone)]
+pub struct SpeechFinal {
+    pub capture_id: u64,
+    pub utterance_id: u64,
+    pub text: String,
+    /// Time from the end of speech to this text, measured on one clock (native).
+    pub native_ms: u64,
+    /// "live" (the stream's own text) or "merged" (live text with the refused stretch refilled after an
+    /// overload). Only the refused audio is re-run, never the whole utterance.
+    pub source: &'static str,
+    pub error: Option<String>,
+}
+
+pub fn emit_final(app: &AppHandle, f: SpeechFinal) {
+    let _ = app.emit("speech-final", f);
+}
