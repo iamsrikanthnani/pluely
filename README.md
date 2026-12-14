@@ -21,8 +21,8 @@ no source. What you have checked out here is a fork that runs entirely on your m
 - **The answer engine is a CLI you already have.** Claude Code and Qoder run as persistent warm processes
   over `stream-json`, so there is no key to manage and no cold start per message. HTTP providers still work
   through curl templates.
-- **No Pluely cloud.** Licence gating and hosted-API routing are removed from this fork; provider secrets
-  stay in the OS keychain.
+- **No Pluely cloud.** Licence gating and hosted-API routing are removed from this fork. Provider secrets
+  live in `localStorage`, not the OS keychain — see [the debt list](docs/ARCHITECTURE.md#81-known-debt-deferred).
 - **Dev Space** (the `/ai-speech` page) is where the model catalog, latency probes and audio settings live.
 
 Build it: [LOCAL_SETUP.md](LOCAL_SETUP.md) · Understand it: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)

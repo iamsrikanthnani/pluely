@@ -29,7 +29,7 @@ Two halves joined by Tauri commands (JS → Rust) and events (Rust → JS).
    stt_catalog.rs      transcribe-cpp models (whisper.cpp family, GGUF) — live + one-shot
    stt_local.rs        shared: WAV decode, resampler to 16 kHz, SpeechFinal, emit_final
    cli_agent.rs        warm Claude Code / Qoder CLI processes, stream-json, cancel, metrics
-   db.rs + plugins     SQLite (tauri-plugin-sql), keychain for provider secrets
+   db.rs + plugins     SQLite (tauri-plugin-sql); provider secrets are in localStorage, not the keychain
                                    │  events: speech-endpoint · speech-detected · speech-final · stt-live ·
                                    │          stt-partial · stt-overload · stt-error · cli_agent_* 
                                    ▼
