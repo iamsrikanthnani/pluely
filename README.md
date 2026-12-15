@@ -24,8 +24,27 @@ no source. What you have checked out here is a fork that runs entirely on your m
 - **No Pluely cloud.** Licence gating and hosted-API routing are removed from this fork. Provider secrets
   live in `localStorage`, not the OS keychain — see [the debt list](docs/ARCHITECTURE.md#81-known-debt-deferred).
 - **Dev Space** (the `/ai-speech` page) is where the model catalog, latency probes and audio settings live.
+- **No auto-updater.** This fork removed the updater, so there is no signed update channel to subscribe to.
+  New builds are published as [releases](https://github.com/userisaziz/pluely/releases) instead.
 
-Build it: [LOCAL_SETUP.md](LOCAL_SETUP.md) · Understand it: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+### ⬇ Get this fork
+
+| build | what it is |
+|---|---|
+| [v1.1.0](https://github.com/userisaziz/pluely/releases/tag/v1.1.0) · [`Pluely-1.1.0-macos-arm64.zip`](https://github.com/userisaziz/pluely/releases/download/v1.1.0/Pluely-1.1.0-macos-arm64.zip) | latest: local STT, warm CLI agents, live streaming transcript |
+| [v1.0.0](https://github.com/userisaziz/pluely/releases/tag/v1.0.0) · [`Pluely-1.0.0-macos-arm64.zip`](https://github.com/userisaziz/pluely/releases/download/v1.0.0/Pluely-1.0.0-macos-arm64.zip) | first release of the fork |
+
+**macOS on Apple Silicon (arm64), macOS 11+ only.** These are debug builds, ad-hoc signed and not
+notarised, so after unzipping run once:
+
+```bash
+xattr -dr com.apple.quarantine Pluely.app
+```
+
+Then open it, show the window with **Cmd+\\**, and start capture with **Cmd+Shift+M**. Windows and Linux
+are not built. Prefer to build it yourself? [LOCAL_SETUP.md](LOCAL_SETUP.md).
+
+Understand it: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
 ---
 
@@ -59,6 +78,10 @@ The short story is [further down this page](#why-pluely-v1-is-closed-source), an
 <div align="center">
 
 ### 🚀 **Get the Latest Release**
+
+> **Upstream's downloads, not the fork's.** The buttons below fetch upstream Pluely v1 — signed binaries
+> with hosted models, no source. For **this fork**, use the [releases above](#-get-this-fork) or
+> [build it yourself](LOCAL_SETUP.md).
 
 [![Download for macOS](https://img.shields.io/badge/Download%20for-macOS-000000?style=for-the-badge&logo=apple&logoColor=white)](https://pluely.com/download/macos) &nbsp; [![Download for Linux](https://img.shields.io/badge/Download%20for-Linux-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://pluely.com/download/linux) &nbsp; [![Download for Windows](https://img.shields.io/badge/Download%20for-Windows-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://pluely.com/download/windows)
 
