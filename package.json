@@ -1,7 +1,7 @@
 {
   "name": "pluely",
   "private": false,
-  "version": "0.1.9",
+  "version": "1.1.0",
   "description": "The Open Source Alternative to Cluely - A lightning-fast, privacy-first AI assistant that works seamlessly during meetings, interviews, and conversations without anyone knowing.",
   "author": {
     "name": "Srikanth Nani",
@@ -37,8 +37,12 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "test": "npm run test:listen && npm run test:flow",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "test:listen": "node --test tests/listen-session.test.ts",
+    "test:flow": "bash tests/frontend-flow/run.sh",
+    "test:native": "bash tests/native-listen/run.sh"
   },
   "dependencies": {
     "@bany/curl-to-json": "^1.2.8",

@@ -52,6 +52,26 @@ export const DEFAULT_SHORTCUT_ACTIONS: ShortcutAction[] = [
     },
   },
   {
+    id: "my_voice",
+    name: "My Voice",
+    description: "Turn your own microphone on or off during Auto-detect (as context only)",
+    defaultKey: {
+      macos: "cmd+shift+y",
+      windows: "ctrl+shift+y",
+      linux: "ctrl+shift+y",
+    },
+  },
+  {
+    id: "last_reply",
+    name: "Last Reply",
+    description: "Show (or hide) the last AI reply, without asking again",
+    defaultKey: {
+      macos: "cmd+shift+l",
+      windows: "ctrl+shift+l",
+      linux: "ctrl+shift+l",
+    },
+  },
+  {
     id: "audio_recording",
     name: "Voice Input",
     description: "Start voice recording",

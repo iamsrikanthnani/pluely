@@ -139,3 +139,12 @@ export function isValidConversationId(id: string): boolean {
 export function isValidMessageId(id: string): boolean {
   return /^msg_\d+_(user|assistant|system)$/.test(id);
 }
+
+/**
+ * MAX_CONTEXT_EXCHANGES
+ *
+ * Only the last N exchanges (user + assistant) are sent to the AI, for every provider. Keeps prompts
+ * small so replies stay fast during long calls. The CLI sessions use the same window (Rust
+ * HISTORY_WINDOW in cli_agent.rs).
+ */
+export const MAX_CONTEXT_EXCHANGES = 5;

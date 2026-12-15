@@ -1,13 +1,15 @@
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-mod activate;
-mod api;
 mod capture;
+mod cli_agent;
 mod db;
 mod shortcuts;
+mod queue_gate;
+mod stt_catalog;
+mod stt_local;
+mod stt_parakeet;
 mod window;
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Manager, WebviewWindow};
-use tauri_plugin_posthog::{init as posthog_init, PostHogConfig, PostHogOptions};
 use tokio::task::JoinHandle;
 mod speaker;
 use capture::CaptureState;
@@ -22,6 +24,8 @@ pub struct AudioState {
     stream_task: Arc<Mutex<Option<JoinHandle<()>>>>,
     vad_config: Arc<Mutex<VadConfig>>,
     is_capturing: Arc<Mutex<bool>>,
+    /// Increments on every capture start; events carry it so stale ones can be ignored.
+    capture_id: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[tauri::command]
@@ -31,8 +35,8 @@ fn get_app_version() -> String {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Get PostHog API key
-    let posthog_api_key = option_env!("POSTHOG_API_KEY").unwrap_or("").to_string();
+    // Route the speech engine's (very chatty) native logs into the log crate instead of stderr.
+    transcribe_cpp::init_logging();
     let mut builder = tauri::Builder::default()
         .plugin(
             tauri_plugin_sql::Builder::default()
@@ -48,24 +52,10 @@ pub fn run() {
         .manage(shortcuts::LicenseState::default())
         .manage(shortcuts::MoveWindowState::default())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_http::init())
         .plugin(tauri_plugin_keychain::init())
-        .plugin(tauri_plugin_shell::init()) // Add shell plugin
-        .plugin(posthog_init(PostHogConfig {
-            api_key: posthog_api_key,
-            options: Some(PostHogOptions {
-                // disable session recording
-                disable_session_recording: Some(true),
-                // disable pageview
-                capture_pageview: Some(false),
-                // disable pageleave
-                capture_pageleave: Some(false),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }))
-        .plugin(tauri_plugin_machine_uid::init());
+        .plugin(tauri_plugin_shell::init()); // Add shell plugin
+
     #[cfg(target_os = "macos")]
     {
         builder = builder.plugin(tauri_nspanel::init());
@@ -89,21 +79,26 @@ pub fn run() {
             shortcuts::set_app_icon_visibility,
             shortcuts::set_always_on_top,
             shortcuts::exit_app,
-            activate::activate_license_api,
-            activate::deactivate_license_api,
-            activate::validate_license_api,
-            activate::mask_license_key_cmd,
-            activate::get_checkout_url,
-            activate::secure_storage_save,
-            activate::secure_storage_get,
-            activate::secure_storage_remove,
-            api::transcribe_audio,
-            api::chat_stream_response,
-            api::fetch_models,
-            api::fetch_prompts,
-            api::create_system_prompt,
-            api::check_license_status,
-            api::get_activity,
+            cli_agent::cli_agent_stream,
+            cli_agent::cli_agent_cancel,
+            cli_agent::cli_agent_check,
+            cli_agent::cli_agent_models,
+            cli_agent::cli_agent_warm,
+            cli_agent::cli_agent_stop,
+            cli_agent::cli_agent_state,
+            stt_catalog::stt_catalog_list,
+            stt_catalog::stt_catalog_download,
+            stt_catalog::stt_catalog_cancel,
+            stt_catalog::stt_catalog_delete,
+            stt_catalog::stt_catalog_transcribe,
+            stt_catalog::stt_catalog_stream_start,
+            stt_catalog::stt_catalog_stream_stop,
+            stt_parakeet::local_parakeet_model_status,
+            stt_parakeet::local_parakeet_download_models,
+            stt_parakeet::local_parakeet_transcribe,
+            stt_parakeet::local_parakeet_stream_start,
+            stt_parakeet::local_parakeet_stream_feed,
+            stt_parakeet::local_parakeet_stream_stop,
             speaker::start_system_audio_capture,
             speaker::stop_system_audio_capture,
             speaker::manual_stop_continuous,
@@ -206,8 +201,13 @@ pub fn run() {
     }
 
     builder
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app, event| {
+            if let tauri::RunEvent::Exit = event {
+                stt_catalog::shutdown();
+            }
+        });
 }
 
 #[cfg(target_os = "macos")]

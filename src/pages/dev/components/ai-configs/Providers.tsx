@@ -3,6 +3,7 @@ import { UseSettingsReturn } from "@/types";
 import curl2Json, { ResultJSON } from "@bany/curl-to-json";
 import { KeyIcon, TrashIcon } from "lucide-react";
 import { useEffect, useState } from "react";
+import { cliAgentForProvider } from "@/lib/functions/cli-agent.function";
 
 export const Providers = ({
   allAiProviders,
@@ -48,7 +49,7 @@ export const Providers = ({
         />
         <Selection
           selected={selectedAIProvider?.provider}
-          options={allAiProviders?.map((provider) => {
+          options={allAiProviders?.filter((p) => !cliAgentForProvider(p.id)).map((provider) => {
             const json = curl2Json(provider?.curl);
             return {
               label: provider?.isCustom

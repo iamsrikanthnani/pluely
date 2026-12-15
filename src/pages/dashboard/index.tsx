@@ -1,66 +1,27 @@
-import { useCallback, useEffect, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { GetLicense } from "@/components";
-import { PluelyApiSetup, Usage } from "./components";
+import { Link } from "react-router-dom";
 import { PageLayout } from "@/layouts";
-import { useApp } from "@/contexts";
+
+const links = [
+  { to: "/ai-speech", title: "AI & Speech", text: "Choose and tune the AI that answers and the speech engine that listens." },
+  { to: "/audio", title: "Audio", text: "Choose your microphone and system-audio devices." },
+  { to: "/responses", title: "Responses", text: "Response length, language and AI provider options." },
+  { to: "/settings", title: "Settings", text: "Theme, autostart and window behaviour." },
+];
 
 const Dashboard = () => {
-  const { hasActiveLicense } = useApp();
-  const [activity, setActivity] = useState<any>(null);
-  const [loadingActivity, setLoadingActivity] = useState(false);
-
-  const fetchActivity = useCallback(async () => {
-    if (!hasActiveLicense) {
-      setActivity({ data: [], total_tokens_used: 0 });
-      return;
-    }
-    setLoadingActivity(true);
-    try {
-      const response = await invoke("get_activity");
-      const responseData: any = response;
-      if (responseData && responseData.success) {
-        setActivity(responseData);
-      } else {
-        setActivity({ data: [], total_tokens_used: 0 });
-      }
-    } catch (error) {
-      setActivity({ data: [], total_tokens_used: 0 });
-    } finally {
-      setLoadingActivity(false);
-    }
-  }, [hasActiveLicense]);
-
-  useEffect(() => {
-    if (hasActiveLicense) {
-      fetchActivity();
-    } else {
-      setActivity(null);
-    }
-  }, [fetchActivity, hasActiveLicense]);
-
-  const activityData =
-    activity && Array.isArray(activity.data) ? activity.data : [];
-  const totalTokens =
-    activity && typeof activity.total_tokens_used === "number"
-      ? activity.total_tokens_used
-      : 0;
-
   return (
     <PageLayout
       title="Dashboard"
-      description="Pluely license to unlock faster responses, quicker support and premium features."
-      rightSlot={!hasActiveLicense ? <GetLicense /> : null}
+      description="Everything runs with your own providers or fully offline with local models."
     >
-      {/* Pluely API Setup */}
-      <PluelyApiSetup />
-
-      <Usage
-        loading={loadingActivity}
-        onRefresh={fetchActivity}
-        data={activityData}
-        totalTokens={totalTokens}
-      />
+      <div className="grid gap-3 sm:grid-cols-2">
+        {links.map((l) => (
+          <Link key={l.to} to={l.to} className="rounded-lg border p-4 transition-colors hover:bg-muted/50">
+            <h3 className="text-sm font-semibold">{l.title}</h3>
+            <p className="text-xs text-muted-foreground">{l.text}</p>
+          </Link>
+        ))}
+      </div>
     </PageLayout>
   );
 };

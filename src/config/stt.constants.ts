@@ -1,5 +1,20 @@
 export const SPEECH_TO_TEXT_PROVIDERS = [
   {
+    // Handled in-app (see local-stt.function.ts); the curl only declares variables.
+    id: "local-parakeet",
+    name: "Local Parakeet Multitalker EN (offline)",
+    curl: `curl local://parakeet -F "file={{AUDIO}}" -F "speaker_labels={{SPEAKER_LABELS}}"`,
+    responseContentPath: "text",
+    streaming: true,
+  },
+  {
+    id: "local-models",
+    name: "Offline models",
+    curl: `curl local://models -F "file={{AUDIO}}" -F "language={{LANGUAGE}}"`,
+    responseContentPath: "text",
+    streaming: false,
+  },
+  {
     id: "openai-whisper",
     name: "OpenAI Whisper",
     curl: `curl -X POST "https://api.openai.com/v1/audio/transcriptions" \\

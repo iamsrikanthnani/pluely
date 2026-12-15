@@ -4,6 +4,21 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useApp } from "@/contexts";
 import { fetchSTT, fetchAIResponse } from "@/lib/functions";
+import { LOCAL_MODELS_ID, LOCAL_PARAKEET_ID } from "@/lib/functions/local-stt.function";
+import { cliAgentForProvider, modelVar, warmCliAgent } from "@/lib/functions/cli-agent.function";
+import { buildEnhancedSystemPrompt } from "@/lib/functions/ai-response.function";
+import { subscribe } from "@/lib/tauri-events";
+import { getLiveTextCatalog } from "@/lib/live-text-pref";
+import { getMyVoice, setMyVoicePref, isEcho, withMyVoiceContext } from "@/lib/my-voice";
+import { ListenSession, withEarlierContext } from "@/lib/listen-session";
+import type { Final } from "@/lib/listen-session";
+import {
+  getKeepReplyOnStop,
+  setKeepReplyOnStop as persistKeepReplyOnStop,
+  saveLastReply,
+  loadLastReply,
+  SavedReply,
+} from "@/lib/reply-prefs";
 import {
   DEFAULT_QUICK_ACTIONS,
   DEFAULT_SYSTEM_PROMPT,
@@ -39,7 +54,7 @@ const DEFAULT_VAD_CONFIG: VadConfig = {
   hop_size: 1024,
   sensitivity_rms: 0.012, // Much less sensitive - only real speech
   peak_threshold: 0.035, // Higher threshold - filters clicks/noise
-  silence_chunks: 45, // ~1.0s of required silence
+  silence_chunks: 28, // ~0.65s of required silence (was ~1.0s: lower = faster replies, may split long pauses)
   min_speech_chunks: 7, // ~0.16s - captures short answers
   pre_speech_chunks: 12, // ~0.27s - enough to catch word start
   noise_gate_threshold: 0.003, // Stronger noise filtering
@@ -156,6 +171,125 @@ export function useSystemAudio() {
     }
   }, []);
 
+  // Live local Parakeet streaming (VAD mode only): partial text shown while speaking
+  const [liveTranscript, setLiveTranscript] = useState("");
+  // Per-reply timing shown in the window: speech-to-text, first word of the answer, whole answer.
+  const [latency, setLatency] = useState<{ stt_ms: number | null; first_ms: number | null; total_ms: number } | null>(null);
+  const sttMsRef = useRef<number | null>(null);
+  // Keep the last reply on screen after stopping (user setting) and recall it with a shortcut.
+  const [keepReplyOnStop, setKeepReplyOnStopState] = useState<boolean>(getKeepReplyOnStop());
+  const keepReplyRef = useRef(keepReplyOnStop);
+  const lastReplyRef = useRef<SavedReply | null>(loadLastReply());
+  const setKeepReplyOnStop = useCallback((on: boolean) => {
+    keepReplyRef.current = on;
+    setKeepReplyOnStopState(on);
+    persistKeepReplyOnStop(on);
+  }, []);
+
+  // "My voice": your microphone as context during Auto-detect. It never triggers a reply.
+  const [myVoice, setMyVoiceState] = useState<boolean>(getMyVoice());
+  const myVoiceRef = useRef(myVoice);
+  const [myVoiceLines, setMyVoiceLines] = useState<{ id: string; text: string; at: number }[]>([]);
+  const myVoiceLinesRef = useRef<{ id: string; text: string; at: number }[]>([]);
+  const [myVoiceNote, setMyVoiceNote] = useState("");
+  const recentMacRef = useRef<{ text: string; at: number }[]>([]); // what the Mac side said lately (echo check)
+  const setMyVoice = useCallback((on: boolean) => {
+    myVoiceRef.current = on;
+    setMyVoiceState(on);
+    setMyVoicePref(on);
+    if (!on) setMyVoiceNote("");
+  }, []);
+  const toggleMyVoice = useCallback(() => setMyVoice(!myVoiceRef.current), [setMyVoice]);
+
+  // Lines handed to an answer stay "in flight" until it completes; if it is cancelled they come back.
+  const myVoiceInFlightRef = useRef<{ id: string; text: string; at: number }[] | null>(null);
+
+  /** Your recent lines, minus any that are only the Mac's sound leaking into the mic; hands them to a request. */
+  const takeMyVoiceContext = useCallback((): string[] => {
+    const now = Date.now();
+    const mac = recentMacRef.current.map((r) => r.text);
+    const keep = myVoiceLinesRef.current.filter((l) => now - l.at < 120000 && !isEcho(l.text, mac));
+    myVoiceInFlightRef.current = keep;
+    myVoiceLinesRef.current = [];
+    setMyVoiceLines([]);
+    return keep.map((l) => l.text);
+  }, []);
+  /** The answer that used them finished: they are consumed. */
+  const confirmMyVoice = useCallback(() => {
+    myVoiceInFlightRef.current = null;
+  }, []);
+  /** The answer that used them was cancelled: put them back, ahead of anything newer. */
+  const restoreMyVoice = useCallback(() => {
+    const back = myVoiceInFlightRef.current;
+    myVoiceInFlightRef.current = null;
+    if (back && back.length) {
+      myVoiceLinesRef.current = [...back, ...myVoiceLinesRef.current].slice(-5);
+      setMyVoiceLines(myVoiceLinesRef.current);
+    }
+  }, []);
+
+  // Which live engine runs for the current capture: ONNX Parakeet, a streaming catalog model, or none.
+  const liveKindRef = useRef<"parakeet" | "catalog" | null>(null);
+  const isLocalParakeet = selectedSttProvider.provider === LOCAL_PARAKEET_ID;
+
+  /** Start live STT when the selected speech provider can stream; otherwise stay in one-shot mode. */
+  const startLive = useCallback(async () => {
+    liveKindRef.current = null;
+    setLiveTranscript("");
+    try {
+      if (isLocalParakeet) {
+        const status = await invoke<{ downloaded: boolean }>("local_parakeet_model_status");
+        if (status.downloaded) {
+          const v = selectedSttProvider.variables ?? {};
+          await invoke("local_parakeet_stream_start", {
+            labelSpeakers: (v.speaker_labels ?? v.SPEAKER_LABELS) === "true",
+          });
+          liveKindRef.current = "parakeet";
+        }
+        // Not downloaded: the one-shot path triggers the download and reports progress.
+      } else if (selectedSttProvider.provider === LOCAL_MODELS_ID) {
+        const v = selectedSttProvider.variables ?? {};
+        const [id, quant] = (v.MODEL ?? v.model ?? "").split("|");
+        // Live text is opt-in: finalising a streamed sentence is slower than one-shot transcription.
+        if (id && quant && getLiveTextCatalog() && !myVoiceRef.current) {
+          await invoke("stt_catalog_stream_start", { id, quant });
+          liveKindRef.current = "catalog";
+        }
+      }
+    } catch {
+      // Model cannot stream (or is not downloaded): per-utterance one-shot transcription.
+      liveKindRef.current = null;
+    }
+  }, [isLocalParakeet, selectedSttProvider]);
+
+  const stopLive = useCallback(async () => {
+    const kind = liveKindRef.current;
+    liveKindRef.current = null;
+    if (kind === "parakeet") await invoke("local_parakeet_stream_stop", { labelSpeakers: false }).catch(() => {});
+    if (kind === "catalog") await invoke("stt_catalog_stream_stop").catch(() => {});
+  }, []);
+
+  /** Warm the CLI brain with the exact prompt system-audio replies will use (no-op for HTTP providers). */
+  const warmBrain = useCallback(() => {
+    const agent = cliAgentForProvider(selectedAIProvider.provider);
+    if (!agent) return;
+    const prompt = useSystemPrompt ? systemPrompt || DEFAULT_SYSTEM_PROMPT : contextContent || DEFAULT_SYSTEM_PROMPT;
+    warmCliAgent(agent, modelVar(selectedAIProvider.variables), buildEnhancedSystemPrompt(prompt));
+  }, [selectedAIProvider, useSystemPrompt, systemPrompt, contextContent]);
+
+  useEffect(() => {
+    const offs = [
+      // ONNX Parakeet: per-speaker text deltas
+      subscribe<{ speaker: number; text: string }[]>("stt-partial", (e) =>
+        setLiveTranscript((prev) => prev + e.payload.map((d) => d.text).join(""))
+      ),
+      // catalog streaming models: full flicker-free snapshot
+      subscribe<{ text: string }>("stt-live", (e) => setLiveTranscript(e.payload.text)),
+      subscribe<string>("stt-error", (e) => setError(`Live transcription: ${e.payload}`)),
+    ];
+    return () => offs.forEach((off) => off());
+  }, []);
+
   // Handle continuous recording progress events AND error events
   useEffect(() => {
     let progressUnlisten: (() => void) | undefined;
@@ -216,109 +350,151 @@ export function useSystemAudio() {
     };
   }, []);
 
-  // Handle single speech detection event (both VAD and continuous modes)
-  useEffect(() => {
-    let speechUnlisten: (() => void) | undefined;
+  // ---- Auto-detect: ONE set of listeners for the whole life of the hook ------------------------------
+  // Native code numbers every capture and utterance. A ref-backed session owns the current capture, the
+  // order of transcripts and the running answer. The listeners are registered once and read the latest
+  // state through refs (they used to be torn down and rebuilt whenever the message count changed, which
+  // could drop a speech event in the gap).
+  const sessionRef = useRef(new ListenSession());
+  const sttChainRef = useRef<Promise<void>>(Promise.resolve()); // one-shot transcriptions run one at a time, in order
+  const [overloads, setOverloads] = useState(0);
+  type FinalPayload = { capture_id: number; utterance_id: number; text: string; native_ms: number; source: "live" | "merged"; error?: string | null };
+  type DetectedPayload = { capture_id: number; utterance_id: number; wav_b64: string };
+  const ctlRef = useRef<{ onFinal: (f: Final) => void; onDetected: (p: DetectedPayload) => void }>({
+    onFinal: () => {},
+    onDetected: () => {},
+  });
 
-    const setupEventListener = async () => {
-      try {
-        speechUnlisten = await listen("speech-detected", async (event) => {
-          try {
-            if (!capturing) return;
+  /** Ask the AI about one finished utterance. Earlier unanswered lines and your own voice ride along. */
+  const answerFor = async (f: { captureId: number; utteranceId: number }, text: string) => {
+    const s = sessionRef.current;
+    setLastTranscription(text);
+    setError("");
 
-            const base64Audio = event.payload as string;
-            // Convert to blob
-            const binaryString = atob(base64Audio);
-            const bytes = new Uint8Array(binaryString.length);
-            for (let i = 0; i < binaryString.length; i++) {
-              bytes[i] = binaryString.charCodeAt(i);
-            }
-            const audioBlob = new Blob([bytes], { type: "audio/wav" });
+    const effectiveSystemPrompt = useSystemPrompt
+      ? systemPrompt || DEFAULT_SYSTEM_PROMPT
+      : contextContent || DEFAULT_SYSTEM_PROMPT;
+    // Conversation is stored newest-first; the AI needs oldest-first.
+    const previousMessages = [...conversation.messages]
+      .sort((a, b) => a.timestamp - b.timestamp)
+      .map((msg) => ({ role: msg.role, content: msg.content }));
 
-            const usePluelyAPI = await shouldUsePluelyAPI();
-            if (!selectedSttProvider.provider && !usePluelyAPI) {
-              setError("No speech provider selected.");
-              return;
-            }
+    // Remember what the Mac side said (for the echo check), then build the request.
+    const nowMs = Date.now();
+    recentMacRef.current = [...recentMacRef.current.filter((r) => nowMs - r.at < 30000), { text, at: nowMs }];
+    const earlier = s.startAnswer(f, text);
+    const mine = takeMyVoiceContext();
+    const message = withMyVoiceContext(mine, withEarlierContext(earlier, text));
 
-            const providerConfig = allSttProviders.find(
-              (p) => p.id === selectedSttProvider.provider
-            );
+    const status = await processWithAI(message, effectiveSystemPrompt, previousMessages);
 
-            if (!providerConfig && !usePluelyAPI) {
-              setError("Speech provider config not found.");
-              return;
-            }
+    // Only the answer that is STILL the current one may settle shared state; a replaced answer was
+    // already handled when it was cancelled.
+    const cur = s.inFlightKey();
+    const stillCurrent = !!cur && cur.captureId === f.captureId && cur.utteranceId === f.utteranceId;
+    if (!stillCurrent) return;
+    if (status === "done") {
+      s.answerDone(f);
+      confirmMyVoice();
+    } else {
+      s.answerCancelled(f); // cancelled or failed: its words are carried into the next request
+      restoreMyVoice();
+    }
+  };
 
-            setIsProcessing(true);
-
-            // Add timeout wrapper for STT request (30 seconds)
-            const sttPromise = fetchSTT({
-              provider: providerConfig,
-              selectedProvider: selectedSttProvider,
-              audio: audioBlob,
-            });
-
-            const timeoutPromise = new Promise<string>((_, reject) => {
-              setTimeout(
-                () => reject(new Error("Speech transcription timed out (30s)")),
-                30000
-              );
-            });
-
-            try {
-              const transcription = await Promise.race([
-                sttPromise,
-                timeoutPromise,
-              ]);
-
-              if (transcription.trim()) {
-                setLastTranscription(transcription);
-                setError("");
-
-                const effectiveSystemPrompt = useSystemPrompt
-                  ? systemPrompt || DEFAULT_SYSTEM_PROMPT
-                  : contextContent || DEFAULT_SYSTEM_PROMPT;
-
-                const previousMessages = conversation.messages.map((msg) => {
-                  return { role: msg.role, content: msg.content };
-                });
-
-                await processWithAI(
-                  transcription,
-                  effectiveSystemPrompt,
-                  previousMessages
-                );
-              } else {
-                setError("Received empty transcription");
-              }
-            } catch (sttError: any) {
-              console.error("STT Error:", sttError);
-              setError(sttError.message || "Failed to transcribe audio");
-              setIsPopoverOpen(true);
-            }
-          } catch (err) {
-            setError("Failed to process speech");
-          } finally {
-            setIsProcessing(false);
-          }
-        });
-      } catch (err) {
-        setError("Failed to setup speech listener");
+  // Rebuilt every render so it always sees the latest state; the listeners below only call into it.
+  ctlRef.current = {
+    onFinal: (f) => {
+      const s = sessionRef.current;
+      const d = s.accept(f);
+      if (!d.accepted) return; // an older capture, or already seen
+      sttMsRef.current = f.ms ?? null;
+      setLiveTranscript("");
+      setIsProcessing(false);
+      if (f.error) setError(`Speech-to-text: ${f.error}`);
+      if (!d.text) {
+        if (f.source === "oneshot" && !f.error) setError("Received empty transcription");
+        return;
       }
-    };
+      if (!d.start) return; // finished after a newer utterance: kept as context, may not start an answer
+      if (d.cancelInFlight) {
+        // The running answer is obsolete: stop it, and carry its words (and your lines) forward.
+        const old = s.inFlightKey();
+        abortControllerRef.current?.abort();
+        if (old) s.answerCancelled(old);
+        restoreMyVoice();
+      }
+      void answerFor(f, d.text);
+    },
 
-    setupEventListener();
+    // One-shot path (no streaming engine): the audio arrives as a WAV; transcribe in utterance order.
+    onDetected: (p) => {
+      const s = sessionRef.current;
+      if (!s.isCurrent(p.capture_id)) return;
+      setIsProcessing(true);
+      const t0 = performance.now();
+      sttChainRef.current = sttChainRef.current.then(async () => {
+        if (!s.isCurrent(p.capture_id)) return;
+        try {
+          if (!selectedSttProvider.provider) {
+            setError("No speech provider selected.");
+            setIsProcessing(false);
+            return;
+          }
+          const providerConfig = allSttProviders.find((x) => x.id === selectedSttProvider.provider);
+          if (!providerConfig) {
+            setError("Speech provider config not found.");
+            setIsProcessing(false);
+            return;
+          }
+          const bin = atob(p.wav_b64);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const text = await Promise.race([
+            fetchSTT({ provider: providerConfig, selectedProvider: selectedSttProvider, audio: new Blob([bytes], { type: "audio/wav" }) }),
+            new Promise<string>((_, reject) => {
+              timer = setTimeout(() => reject(new Error("Speech transcription timed out (30s)")), 30000);
+            }),
+          ]).finally(() => clearTimeout(timer));
+          ctlRef.current.onFinal({
+            captureId: p.capture_id,
+            utteranceId: p.utterance_id,
+            text,
+            source: "oneshot",
+            ms: performance.now() - t0, // includes any wait behind an earlier utterance
+          });
+        } catch (sttError: any) {
+          console.error("STT Error:", sttError);
+          setError(sttError?.message || "Failed to transcribe audio");
+          setIsPopoverOpen(true);
+          setIsProcessing(false);
+        }
+      });
+    },
+  };
 
-    return () => {
-      if (speechUnlisten) speechUnlisten();
-    };
-  }, [
-    capturing,
-    selectedSttProvider,
-    allSttProviders,
-    conversation.messages.length,
-  ]);
+  useEffect(() => {
+    const offs = [
+      // the moment you stop speaking: show "processing" before any text exists
+      subscribe<{ capture_id: number; utterance_id: number }>("speech-endpoint", (e) => {
+        if (sessionRef.current.isCurrent(e.payload.capture_id)) setIsProcessing(true);
+      }),
+      subscribe<DetectedPayload>("speech-detected", (e) => ctlRef.current.onDetected(e.payload)),
+      subscribe<FinalPayload>("speech-final", (e) =>
+        ctlRef.current.onFinal({
+          captureId: e.payload.capture_id,
+          utteranceId: e.payload.utterance_id,
+          text: e.payload.text,
+          source: e.payload.source,
+          ms: e.payload.native_ms,
+          error: e.payload.error,
+        })
+      ),
+      subscribe("stt-overload", () => setOverloads((n) => n + 1)),
+    ];
+    return () => offs.forEach((off) => off());
+  }, []);
 
   // Context management functions
   const saveContextSettings = useCallback(
@@ -420,9 +596,10 @@ export function useSystemAudio() {
       }
     }
 
-    const previousMessages = updatedMessages.map((msg) => {
-      return { role: msg.role, content: msg.content };
-    });
+    // Oldest-first, like every other caller of fetchAIResponse.
+    const previousMessages = [...updatedMessages]
+      .sort((a, b) => a.timestamp - b.timestamp)
+      .map((msg) => ({ role: msg.role, content: msg.content }));
 
     await processWithAI(action, effectiveSystemPrompt, previousMessages);
   };
@@ -438,16 +615,22 @@ export function useSystemAudio() {
           ? selectedAudioDevices.output.id
           : null;
 
-      // Start a new continuous recording session
-      await invoke<string>("start_system_audio_capture", {
+      // Live text while recording (streaming-capable local models) and a warm brain for the reply
+      warmBrain();
+      await startLive();
+
+      // Start a new continuous recording session. The previous recording's transcript may still be
+      // arriving (you can start again right after Stop & send), so its capture stays valid.
+      const capId = await invoke<number>("start_system_audio_capture", {
         vadConfig: vadConfig,
         deviceId: deviceId,
       });
+      sessionRef.current.begin(capId, true);
     } catch (err) {
       console.error("Failed to start continuous recording:", err);
       setError(`Failed to start recording: ${err}`);
     }
-  }, [vadConfig, selectedAudioDevices.output.id]);
+  }, [vadConfig, selectedAudioDevices.output.id, startLive, warmBrain]);
 
   // Ignore current recording (stop without transcription)
   const ignoreContinuousRecording = useCallback(async () => {
@@ -473,13 +656,19 @@ export function useSystemAudio() {
       transcription: string,
       prompt: string,
       previousMessages: Message[]
-    ) => {
+    ): Promise<"done" | "aborted" | "error"> => {
       if (abortControllerRef.current) {
         abortControllerRef.current.abort();
       }
 
-      abortControllerRef.current = new AbortController();
+      // Each answer owns its controller. (The signal used to be created but never given to the request,
+      // so a "cancelled" answer kept streaming and mixed its text into the new one.)
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+      let failed = false;
 
+      const tAI = performance.now();
+      let firstMs: number | null = null;
       try {
         setIsAIProcessing(true);
         setLastAIResponse("");
@@ -490,7 +679,7 @@ export function useSystemAudio() {
         const usePluelyAPI = await shouldUsePluelyAPI();
         if (!selectedAIProvider.provider && !usePluelyAPI) {
           setError("No AI provider selected.");
-          return;
+          return "error";
         }
 
         const provider = allAiProviders.find(
@@ -498,7 +687,7 @@ export function useSystemAudio() {
         );
         if (!provider && !usePluelyAPI) {
           setError("AI provider config not found.");
-          return;
+          return "error";
         }
 
         try {
@@ -509,15 +698,30 @@ export function useSystemAudio() {
             history: previousMessages,
             userMessage: transcription,
             imagesBase64: [],
+            signal: controller.signal,
           })) {
+            if (controller.signal.aborted) break; // a late chunk of an obsolete answer must not reach the UI
+            if (firstMs === null && chunk) firstMs = performance.now() - tAI;
             fullResponse += chunk;
             setLastAIResponse((prev) => prev + chunk);
           }
+          if (!controller.signal.aborted) {
+            setLatency({ stt_ms: sttMsRef.current, first_ms: firstMs, total_ms: performance.now() - tAI });
+          }
         } catch (aiError: any) {
-          setError(aiError.message || "Failed to get AI response");
+          if (!controller.signal.aborted) {
+            failed = true;
+            setError(aiError.message || "Failed to get AI response");
+          }
         }
 
+        // A replaced or cancelled answer is not saved, shown or remembered.
+        if (controller.signal.aborted) return "aborted";
+
         if (fullResponse) {
+          const saved = { transcription, response: fullResponse, at: Date.now() };
+          lastReplyRef.current = saved;
+          saveLastReply(saved);
           const timestamp = Date.now();
           setConversation((prev) => ({
             ...prev,
@@ -540,10 +744,13 @@ export function useSystemAudio() {
             title: prev.title || generateConversationTitle(transcription),
           }));
         }
+        return failed ? "error" : "done";
       } catch (err) {
         setError("Failed to get AI response");
+        return "error";
       } finally {
-        setIsAIProcessing(false);
+        // Only the current answer may clear the flag; an older one finishing late must not hide a newer one.
+        if (abortControllerRef.current === controller) setIsAIProcessing(false);
         // No auto-restart - user manually controls when to start next recording
       }
     },
@@ -553,6 +760,11 @@ export function useSystemAudio() {
   const startCapture = useCallback(async () => {
     try {
       setError("");
+      myVoiceLinesRef.current = [];
+      setMyVoiceLines([]);
+      recentMacRef.current = [];
+      setLastTranscription("");
+      setLastAIResponse("");
 
       const hasAccess = await invoke<boolean>("check_system_audio_access");
       if (!hasAccess) {
@@ -593,17 +805,23 @@ export function useSystemAudio() {
           ? selectedAudioDevices.output.id
           : null;
 
-      // Start capture with VAD config
-      await invoke<string>("start_system_audio_capture", {
+      // Start live STT before audio flows (loads the model) and warm the brain for the reply
+      warmBrain();
+      await startLive();
+
+      // Start capture with VAD config; a new capture invalidates everything from the previous one
+      abortControllerRef.current?.abort();
+      const capId = await invoke<number>("start_system_audio_capture", {
         vadConfig: vadConfig,
         deviceId: deviceId,
       });
+      sessionRef.current.begin(capId);
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : String(err);
       setError(errorMessage);
       setIsPopoverOpen(true);
     }
-  }, [vadConfig, selectedAudioDevices.output.id]);
+  }, [vadConfig, selectedAudioDevices.output.id, startLive, warmBrain]);
 
   const stopCapture = useCallback(async () => {
     try {
@@ -613,8 +831,14 @@ export function useSystemAudio() {
         abortControllerRef.current = null;
       }
 
-      // Stop the audio capture
+      // Stop the audio capture; anything still in flight from it is now stale and ignored
+      sessionRef.current.end();
       await invoke<string>("stop_system_audio_capture");
+      await stopLive();
+      setLiveTranscript("");
+      myVoiceLinesRef.current = [];
+      setMyVoiceLines([]);
+      setMyVoiceNote("");
 
       // Reset ALL states
       setCapturing(false);
@@ -623,8 +847,11 @@ export function useSystemAudio() {
       setIsContinuousMode(false);
       setIsRecordingInContinuousMode(false);
       setRecordingProgress(0);
-      setLastTranscription("");
-      setLastAIResponse("");
+      // Keep the last reply on screen (until dismissed) unless the user turned that off.
+      if (!keepReplyRef.current) {
+        setLastTranscription("");
+        setLastAIResponse("");
+      }
       setError("");
       setIsPopoverOpen(false);
     } catch (err) {
@@ -698,15 +925,20 @@ export function useSystemAudio() {
     resizeWindow,
   ]);
 
+  // The toggle shortcut must see the CURRENT capture state. (It used to close over the state from the
+  // first render, so it could only ever start capture: pressing it while capturing restarted it.)
+  const captureCtl = useRef({ capturing, startCapture, stopCapture });
+  captureCtl.current = { capturing, startCapture, stopCapture };
   useEffect(() => {
     globalShortcuts.registerSystemAudioCallback(async () => {
-      if (capturing) {
-        await stopCapture();
+      const c = captureCtl.current;
+      if (c.capturing) {
+        await c.stopCapture();
       } else {
-        await startCapture();
+        await c.startCapture();
       }
     });
-  }, [startCapture, stopCapture]);
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -714,8 +946,9 @@ export function useSystemAudio() {
         abortControllerRef.current.abort();
       }
       invoke("stop_system_audio_capture").catch(() => {});
+      stopLive();
     };
-  }, []);
+  }, [stopLive]);
 
   // Debounced save to prevent race conditions and improve performance
   useEffect(() => {
@@ -878,11 +1111,90 @@ export function useSystemAudio() {
     ignoreContinuousRecording,
   ]);
 
+  /** One finished sentence from your microphone: transcribe it with the selected speech engine. */
+  const handleMyVoiceAudio = useCallback(
+    async (blob: Blob) => {
+      if (!selectedSttProvider.provider) return;
+      try {
+        const providerConfig = allSttProviders.find((p) => p.id === selectedSttProvider.provider);
+        const text = (
+          await fetchSTT({ provider: providerConfig, selectedProvider: selectedSttProvider, audio: blob })
+        ).trim();
+        if (text.length < 2) return;
+        // fetchSTT reports problems in-band as text (download notices, engine errors)
+        if (/^(Local STT Error|Downloading|No local model|Local Parakeet|Pluely)/i.test(text)) {
+          setMyVoiceNote(text);
+          return;
+        }
+        const macSide = recentMacRef.current.filter((r) => Date.now() - r.at < 30000).map((r) => r.text);
+        if (isEcho(text, macSide)) return; // the Mac's sound leaking into your mic
+        setMyVoiceNote("");
+        myVoiceLinesRef.current = [
+          ...myVoiceLinesRef.current,
+          { id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, text, at: Date.now() },
+        ].slice(-5);
+        setMyVoiceLines(myVoiceLinesRef.current);
+      } catch (e) {
+        setMyVoiceNote(`My voice: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    },
+    [selectedSttProvider, allSttProviders]
+  );
+
+  // Turn My voice on/off from the shortcut (default Cmd/Ctrl+Shift+Y)
+  useEffect(() => {
+    globalShortcuts.registerCustomShortcutCallback("my_voice", () => toggleMyVoice());
+  }, [toggleMyVoice]);
+
+  // Close the reply panel (the reply itself stays recallable with the Last Reply shortcut).
+  const dismissReply = useCallback(() => {
+    setLastTranscription("");
+    setLastAIResponse("");
+    setError("");
+    setIsPopoverOpen(false);
+    resizeWindow(false);
+  }, [resizeWindow]);
+
+  // Latest values for the shortcut handler without re-subscribing on every render.
+  const recallStateRef = useRef({ capturing, isProcessing, isAIProcessing, lastAIResponse });
+  recallStateRef.current = { capturing, isProcessing, isAIProcessing, lastAIResponse };
+
+  /** Last Reply shortcut: show the last reply; press again to hide it. Never interrupts a live reply. */
+  const recallLastReply = useCallback(() => {
+    const st = recallStateRef.current;
+    if (st.isProcessing || st.isAIProcessing) return; // a reply is being produced and is already visible
+    if (st.lastAIResponse) {
+      if (!st.capturing) dismissReply(); // showing a kept/recalled reply: toggle it off
+      return;
+    }
+    const saved = lastReplyRef.current ?? loadLastReply();
+    if (!saved) {
+      setError("No reply to show yet.");
+      return;
+    }
+    setLastTranscription(saved.transcription);
+    setLastAIResponse(saved.response); // the popover opens and the window resizes by itself
+  }, [dismissReply]);
+
+  useEffect(() => subscribe("recall-last-reply", () => recallLastReply()), [recallLastReply]);
+
   return {
     capturing,
+    overloads,
+    myVoice,
+    setMyVoice,
+    myVoiceLines,
+    myVoiceNote,
+    handleMyVoiceAudio,
+    keepReplyOnStop,
+    setKeepReplyOnStop,
+    dismissReply,
+    recallLastReply,
     isProcessing,
     isAIProcessing,
     lastTranscription,
+    liveTranscript,
+    latency,
     lastAIResponse,
     error,
     setupRequired,

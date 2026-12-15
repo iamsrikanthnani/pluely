@@ -35,7 +35,7 @@ impl Default for VadConfig {
             hop_size: 1024,
             sensitivity_rms: 0.012, // Much less sensitive - only real speech
             peak_threshold: 0.035,  // Higher threshold - filters clicks/noise
-            silence_chunks: 45,     // ~1.0s of silence before stopping
+            silence_chunks: 28,     // ~0.65s of silence before stopping (lower = faster replies)
             min_speech_chunks: 7,   // ~0.16s - captures short answers
             pre_speech_chunks: 12,  // ~0.27s - enough to catch word start
             noise_gate_threshold: 0.003, // Stronger noise filtering
@@ -49,7 +49,7 @@ pub async fn start_system_audio_capture(
     app: AppHandle,
     vad_config: Option<VadConfig>,
     device_id: Option<String>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let state = app.state::<crate::AudioState>();
 
     // Check if already capturing (atomic check)
@@ -98,6 +98,9 @@ pub async fn start_system_audio_capture(
         .map_err(|e| format!("Failed to read VAD config: {}", e))?
         .clone();
 
+    // Every capture gets a new id; each event carries it so the UI can ignore anything from an older capture.
+    let capture_id = state.capture_id.fetch_add(1, Ordering::SeqCst) + 1;
+
     // Mark as capturing BEFORE spawning task
     *state
         .is_capturing
@@ -110,9 +113,9 @@ pub async fn start_system_audio_capture(
     let state_clone = app.state::<crate::AudioState>();
     let task = tokio::spawn(async move {
         if vad_config.enabled {
-            run_vad_capture(app_clone.clone(), stream, sr, vad_config).await;
+            run_vad_capture(app_clone.clone(), stream, sr, vad_config, capture_id).await;
         } else {
-            run_continuous_capture(app_clone.clone(), stream, sr, vad_config).await;
+            run_continuous_capture(app_clone.clone(), stream, sr, vad_config, capture_id).await;
         }
 
         let state = app_clone.state::<crate::AudioState>();
@@ -128,7 +131,7 @@ pub async fn start_system_audio_capture(
         .lock()
         .map_err(|e| format!("Failed to store task: {}", e))? = Some(task);
 
-    Ok(())
+    Ok(capture_id)
 }
 
 // VAD-enabled capture - OPTIMIZED for real-time speech detection
@@ -137,8 +140,10 @@ async fn run_vad_capture(
     stream: impl StreamExt<Item = f32> + Unpin,
     sr: u32,
     config: VadConfig,
+    capture_id: u64,
 ) {
     let mut stream = stream;
+    let mut utterance_id: u64 = 0;
     let mut buffer: VecDeque<f32> = VecDeque::new();
     let mut pre_speech: VecDeque<f32> =
         VecDeque::with_capacity(config.pre_speech_chunks * config.hop_size);
@@ -172,7 +177,10 @@ async fn run_vad_capture(
                     in_speech = true;
                     speech_chunks = 0;
 
-                    // Include pre-speech buffer for natural sound
+                    // Include pre-speech buffer for natural sound. The live engine gets the same pre-roll,
+                    // and audio only from here to the endpoint: silence and noise never reach it.
+                    let pre: Vec<f32> = pre_speech.iter().copied().collect();
+                    tap_live(&pre, sr);
                     speech_buffer.extend(pre_speech.drain(..));
 
                     let _ = app.emit("speech-start", ());
@@ -180,15 +188,13 @@ async fn run_vad_capture(
 
                 speech_chunks += 1;
                 speech_buffer.extend_from_slice(&mono);
+                tap_live(&mono, sr);
                 silence_chunks = 0; // Reset silence counter on any speech
 
-                // Safety cap: force emit if exceeds 30s
+                // Safety cap: force emit if exceeds 30s (a new utterance starts if speech continues)
                 if speech_buffer.len() > max_samples {
-                    let normalized_buffer = normalize_audio_level(&speech_buffer, 0.1);
-                    if let Ok(b64) = samples_to_wav_b64(sr, &normalized_buffer) {
-                        // let duration = speech_buffer.len() as f32 / sr as f32;
-                        let _ = app.emit("speech-detected", b64);
-                    }
+                    utterance_id += 1;
+                    finish_utterance(&app, capture_id, utterance_id, &speech_buffer, sr);
                     speech_buffer.clear();
                     in_speech = false;
                     speech_chunks = 0;
@@ -200,6 +206,7 @@ async fn run_vad_capture(
 
                     // Continue collecting during silence (important for natural speech)
                     speech_buffer.extend_from_slice(&mono);
+                    tap_live(&mono, sr);
 
                     // Check if silence duration exceeds threshold
                     if silence_chunks >= config.silence_chunks {
@@ -215,20 +222,11 @@ async fn run_vad_capture(
                                 speech_buffer.truncate(speech_buffer.len() - trim_amount);
                             }
 
-                            // Emit complete speech segment
-                            let normalized_buffer = normalize_audio_level(&speech_buffer, 0.1);
-                            if let Ok(b64) = samples_to_wav_b64(sr, &normalized_buffer) {
-                                // let duration = speech_buffer.len() as f32 / sr as f32;
-                                let _ = app.emit("speech-detected", b64);
-                            } else {
-                                error!("Failed to encode speech to WAV");
-                                let _ = app.emit("audio-encoding-error", "Failed to encode speech");
-                            }
+                            // End of this utterance: flush a live engine in order, or hand the audio over
+                            utterance_id += 1;
+                            finish_utterance(&app, capture_id, utterance_id, &speech_buffer, sr);
                         } else {
-                            let _ = app.emit(
-                                "speech-discarded",
-                                "Audio too short (likely background noise)",
-                            );
+                            discard_utterance(&app);
                         }
 
                         // Reset for next speech detection
@@ -262,6 +260,7 @@ async fn run_continuous_capture(
     stream: impl StreamExt<Item = f32> + Unpin,
     sr: u32,
     config: VadConfig,
+    capture_id: u64,
 ) {
     let mut stream = stream;
     let max_samples = (sr as u64 * config.max_recording_duration_secs) as usize;
@@ -286,6 +285,9 @@ async fn run_continuous_capture(
         config.max_recording_duration_secs,
     );
 
+    // Batch samples for the live local-STT tap (no-op unless a Parakeet stream is active)
+    let mut tap_batch: Vec<f32> = Vec::with_capacity(2048);
+
     // Accumulate audio - check stop flag on EVERY sample for immediate response
     loop {
         // Check stop flag FIRST on every iteration for immediate stopping
@@ -302,6 +304,11 @@ async fn run_continuous_capture(
                         }
 
                         audio_buffer.push(sample);
+                        tap_batch.push(sample);
+                        if tap_batch.len() >= 2048 {
+                            tap_live(&tap_batch, sr);
+                            tap_batch.clear();
+                        }
 
                         let elapsed = start_time.elapsed();
 
@@ -336,27 +343,66 @@ async fn run_continuous_capture(
 
     // Process and emit audio
     if !audio_buffer.is_empty() {
-        // let duration = start_time.elapsed().as_secs_f32();
-
-        // Apply noise gate
-        let cleaned_audio = apply_noise_gate(&audio_buffer, config.noise_gate_threshold);
-        let cleaned_audio = normalize_audio_level(&cleaned_audio, 0.1);
-
-        match samples_to_wav_b64(sr, &cleaned_audio) {
-            Ok(b64) => {
-                let _ = app.emit("speech-detected", b64);
-            }
-            Err(e) => {
-                error!("Failed to encode continuous audio: {}", e);
-                let _ = app.emit("audio-encoding-error", e);
-            }
+        // The last partial batch must reach the live engine before its flush.
+        if !tap_batch.is_empty() {
+            tap_live(&tap_batch, sr);
+            tap_batch.clear();
         }
+        // Apply noise gate; the whole recording is one utterance
+        let cleaned_audio = apply_noise_gate(&audio_buffer, config.noise_gate_threshold);
+        finish_utterance(&app, capture_id, 1, &cleaned_audio, sr);
     } else {
         warn!("No audio captured in continuous mode");
         let _ = app.emit("audio-encoding-error", "No audio recorded");
     }
 
     let _ = app.emit("continuous-recording-stopped", ());
+}
+
+/// Feed the live speech engines (whichever is streaming; both are no-ops otherwise). Never blocks.
+fn tap_live(mono: &[f32], sr: u32) {
+    crate::stt_parakeet::tap_audio(mono, sr);
+    crate::stt_catalog::tap_audio(mono, sr);
+}
+
+#[derive(Serialize, Clone)]
+struct SpeechDetected {
+    capture_id: u64,
+    utterance_id: u64,
+    wav_b64: String,
+}
+
+/// Both capture loops end an utterance here. A streaming engine flushes natively, queued right behind the
+/// utterance's own audio (so order is exact and the next utterance can never leak in), and the UI later
+/// gets `speech-final`. Otherwise the audio goes to the UI as a WAV for one-shot transcription.
+fn finish_utterance(app: &AppHandle, capture_id: u64, utterance_id: u64, samples: &[f32], sr: u32) {
+    let at = Instant::now();
+    let _ = app.emit(
+        "speech-endpoint",
+        serde_json::json!({ "capture_id": capture_id, "utterance_id": utterance_id }),
+    );
+    let normalized = normalize_audio_level(samples, 0.1);
+    if crate::stt_parakeet::try_flush(app, capture_id, utterance_id, at)
+        || crate::stt_catalog::try_flush(app, capture_id, utterance_id, at)
+    {
+        return; // live path: no audio is sent to the UI
+    }
+    match samples_to_wav_b64(sr, &normalized) {
+        Ok(wav_b64) => {
+            let _ = app.emit("speech-detected", SpeechDetected { capture_id, utterance_id, wav_b64 });
+        }
+        Err(e) => {
+            error!("Failed to encode speech to WAV: {}", e);
+            let _ = app.emit("audio-encoding-error", "Failed to encode speech");
+        }
+    }
+}
+
+/// Speech that was too short to count: tell the UI and drop whatever the live engines buffered for it.
+fn discard_utterance(app: &AppHandle) {
+    crate::stt_parakeet::discard();
+    crate::stt_catalog::discard();
+    let _ = app.emit("speech-discarded", "Audio too short (likely background noise)");
 }
 
 // Apply noise gate

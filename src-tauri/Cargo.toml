@@ -1,6 +1,6 @@
 [package]
 name = "pluely"
-version = "0.1.9"
+version = "1.1.0"
 description = "The Open Source Alternative to Cluely - A lightning-fast, privacy-first AI assistant that works seamlessly during meetings, interviews, and conversations without anyone knowing."
 authors = ["Srikanth Nani <mail@srikanthnani.com>"]
 license = "GPL-3.0"
@@ -28,7 +28,6 @@ dotenv = "0.15"
 [dependencies]
 tauri = { version = "2", features = ["macos-private-api"] }
 tauri-plugin-opener = "2"
-tauri-plugin-updater = "2.9.0"
 tauri-plugin-http = "2.5.2"
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-keychain = "2.0"
@@ -50,10 +49,12 @@ tracing = "0.1"
 ringbuf = "0.4.8"
 tauri-plugin-shell = "2.3.1"
 tauri-plugin-sql = { version = "2", features = ["sqlite"] }
-tauri-plugin-posthog = "0.2.4"
-tauri-plugin-machine-uid = "0.1.2"
+transcribe-cpp = { version = "0.4.2", default-features = false }
+sha2 = "0.10"
+parakeet-rs = { version = "=0.4.4", features = ["multitalker"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+transcribe-cpp = { version = "0.4.2", default-features = false, features = ["metal"] }
 tauri-plugin-macos-permissions = "2"
 cidre = "0.11.3"
 tauri-nspanel = { git = "https://github.com/ahkohd/tauri-nspanel", branch = "v2" }

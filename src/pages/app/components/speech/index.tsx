@@ -12,6 +12,8 @@ import {
   LoaderIcon,
   AudioLinesIcon,
   CameraIcon,
+  MicIcon,
+  MicOffIcon,
   PlusIcon,
   XIcon,
 } from "lucide-react";
@@ -19,6 +21,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { ModeSwitcher } from "./ModeSwitcher";
 import { RecordingPanel } from "./RecordingPanel";
 import { ResultsSection } from "./ResultsSection";
+import { MyVoiceListener } from "./MyVoiceListener";
 import { SettingsPanel } from "./SettingsPanel";
 import { PermissionFlow } from "./PermissionFlow";
 import { QuickActions } from "./QuickActions";
@@ -33,6 +36,17 @@ export const SystemAudio = (props: useSystemAudioType) => {
     isProcessing,
     isAIProcessing,
     lastTranscription,
+    liveTranscript,
+    latency,
+    dismissReply,
+    overloads,
+    myVoice,
+    setMyVoice,
+    myVoiceLines,
+    myVoiceNote,
+    handleMyVoiceAudio,
+    keepReplyOnStop,
+    setKeepReplyOnStop,
     lastAIResponse,
     error,
     setupRequired,
@@ -46,7 +60,6 @@ export const SystemAudio = (props: useSystemAudioType) => {
     setContextContent,
     startNewConversation,
     conversation,
-    resizeWindow,
     quickActions,
     addQuickAction,
     removeQuickAction,
@@ -65,7 +78,7 @@ export const SystemAudio = (props: useSystemAudioType) => {
     scrollAreaRef,
   } = props;
 
-  const { hasActiveLicense, supportsImages } = useApp();
+  const { hasActiveLicense, supportsImages, selectedAudioDevices } = useApp();
 
   // View mode toggle
   const [conversationMode, setConversationMode] = useState(false);
@@ -173,6 +186,14 @@ export const SystemAudio = (props: useSystemAudioType) => {
   };
 
   return (
+    <>
+    {capturing && myVoice && (
+      <MyVoiceListener
+        deviceId={selectedAudioDevices?.input?.id}
+        onUtterance={handleMyVoiceAudio}
+        onError={() => {}}
+      />
+    )}
     <Popover
       open={isPopoverOpen}
       onOpenChange={(open) => {
@@ -196,7 +217,8 @@ export const SystemAudio = (props: useSystemAudioType) => {
         </Button>
       </PopoverTrigger>
 
-      {(capturing || setupRequired || error) && (
+      {/* Also mount for a reply with capture off (kept after stopping, or recalled with the shortcut) */}
+      {(capturing || setupRequired || error || !!lastAIResponse || isAIProcessing) && (
         <PopoverContent
           align="end"
           side="bottom"
@@ -247,6 +269,24 @@ export const SystemAudio = (props: useSystemAudioType) => {
                     </Button>
                   )}
 
+                  {/* My voice: your microphone as context (never triggers a reply) */}
+                  {!setupRequired && (
+                    <Button
+                      size="sm"
+                      variant={myVoice ? "default" : "outline"}
+                      onClick={() => setMyVoice(!myVoice)}
+                      className="h-6 text-[10px] gap-1 px-2"
+                      title={
+                        myVoice
+                          ? "Your microphone is on: what you say is added as context. It never triggers a reply. Click to mute."
+                          : "Your microphone is off. Click to include your own voice as context (the AI still only replies to the Mac's audio)."
+                      }
+                    >
+                      {myVoice ? <MicIcon className="w-3 h-3" /> : <MicOffIcon className="w-3 h-3" />}
+                      My voice
+                    </Button>
+                  )}
+
                   {/* New Conversation Button */}
                   {!setupRequired && (
                     <Button
@@ -268,10 +308,7 @@ export const SystemAudio = (props: useSystemAudioType) => {
                       variant="ghost"
                       className="h-6 w-6"
                       title="Close"
-                      onClick={() => {
-                        setIsPopoverOpen(false);
-                        resizeWindow(false);
-                      }}
+                      onClick={dismissReply}
                     >
                       <XIcon className="h-3.5 w-3.5" />
                     </Button>
@@ -282,6 +319,42 @@ export const SystemAudio = (props: useSystemAudioType) => {
 
             <ScrollArea className="flex-1 min-h-0" ref={scrollAreaRef}>
               <div className="p-2 space-y-2">
+                {/* Live streaming transcript (local Parakeet): text appears while speaking */}
+                {capturing && liveTranscript && (
+                  <div className="rounded-lg border border-primary/20 bg-primary/5 p-2">
+                    <p className="text-[11px] text-muted-foreground">
+                      <span className="font-semibold">Live:</span>{" "}
+                      {liveTranscript}
+                      <span className="inline-block w-1.5 h-3 bg-primary animate-pulse ml-0.5 align-middle" />
+                    </p>
+                  </div>
+                )}
+
+                {/* Your own lines (context only) */}
+                {myVoice && (myVoiceLines.length > 0 || myVoiceNote) && (
+                  <div className="rounded-lg border border-dashed p-2 space-y-0.5">
+                    {myVoiceLines.slice(-3).map((l) => (
+                      <p key={l.id} className="text-[11px] text-muted-foreground">
+                        <span className="font-semibold">You:</span> {l.text}
+                      </p>
+                    ))}
+                    {myVoiceNote && <p className="text-[10px] text-amber-600">{myVoiceNote}</p>}
+                  </div>
+                )}
+
+                {/* Per-reply timing */}
+                {isAIProcessing && !lastAIResponse && (
+                  <p className="text-[10px] text-muted-foreground/70">⏱ waiting for the first word…</p>
+                )}
+                {latency && !isAIProcessing && (
+                  <p className="text-[10px] text-muted-foreground/70" title="Everything is counted from the moment you stopped speaking">
+                    ⏱ after you stopped: text {latency.stt_ms != null ? `${Math.round(latency.stt_ms)} ms` : "–"} · first word{" "}
+                    {latency.first_ms != null ? `${Math.round((latency.stt_ms ?? 0) + latency.first_ms)} ms` : "–"} · answer done{" "}
+                    {Math.round((latency.stt_ms ?? 0) + latency.total_ms)} ms
+                    {overloads > 0 && ` · speech engine fell behind ${overloads}× (dropped audio refilled)`}
+                  </p>
+                )}
+
                 {/* Screenshot Preview */}
                 {screenshotImage && (
                   <div className="flex items-center gap-2 p-2 rounded-lg bg-primary/5 border border-primary/20">
@@ -365,6 +438,8 @@ export const SystemAudio = (props: useSystemAudioType) => {
                       setUseSystemPrompt={setUseSystemPrompt}
                       contextContent={contextContent}
                       setContextContent={setContextContent}
+                      keepReplyOnStop={keepReplyOnStop}
+                      setKeepReplyOnStop={setKeepReplyOnStop}
                     />
 
                     {/* Help/Keyboard Shortcuts */}
@@ -393,5 +468,6 @@ export const SystemAudio = (props: useSystemAudioType) => {
         </PopoverContent>
       )}
     </Popover>
+    </>
   );
 };

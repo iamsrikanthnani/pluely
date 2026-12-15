@@ -16,6 +16,11 @@ let globalEventListeners: {
 // Global debounce for screenshot events to prevent duplicates
 let lastScreenshotEventTime = 0;
 
+// Listener setups run one at a time. Several components use this hook and each runs a setup on mount;
+// when they overlapped, none saw the others' listeners to clean up, so every shortcut event was
+// handled once per component (and a toggle shortcut fired twice, undoing itself).
+let globalSetupChain: Promise<void> = Promise.resolve();
+
 // Global callback refs
 let globalInputRef: HTMLInputElement | null = null;
 let globalAudioCallback: (() => void) | null = null;
@@ -252,7 +257,7 @@ export const useGlobalShortcuts = () => {
       }
     };
 
-    setupEventListeners();
+    globalSetupChain = globalSetupChain.then(setupEventListeners);
   }, []);
 
   return {

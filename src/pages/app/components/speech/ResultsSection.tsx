@@ -1,6 +1,7 @@
 import { ChatConversation } from "@/types";
 import { Markdown, Switch, CopyButton } from "@/components";
-import { BotIcon, HeadphonesIcon, Loader2, SparklesIcon } from "lucide-react";
+import { BotIcon, HeadphonesIcon, HistoryIcon, Loader2, SparklesIcon } from "lucide-react";
+import { useState } from "react";
 import { cn } from "@/lib/utils";
 
 type Props = {
@@ -12,6 +13,22 @@ type Props = {
   setConversationMode: (mode: boolean) => void;
 };
 
+type Exchange = { id: string; heard: string; answer: string };
+
+/** The finished question/answer pairs before the one on screen, newest first. */
+function earlierExchanges(conversation: ChatConversation, current: string, count: number): Exchange[] {
+  const msgs = [...conversation.messages].sort((a, b) => a.timestamp - b.timestamp);
+  const all: Exchange[] = [];
+  for (const m of msgs) {
+    if (m.role === "user") all.push({ id: m.id, heard: m.content, answer: "" });
+    else if (m.role === "assistant" && all.length && !all[all.length - 1].answer) all[all.length - 1].answer = m.content;
+  }
+  // The newest pair is the one already shown above; do not repeat it.
+  const last = all[all.length - 1];
+  if (last && (last.heard === current || !last.answer)) all.pop();
+  return all.slice(-count).reverse();
+}
+
 export const ResultsSection = ({
   lastTranscription,
   lastAIResponse,
@@ -22,6 +39,8 @@ export const ResultsSection = ({
 }: Props) => {
   const hasResponse = lastAIResponse || isAIProcessing;
   const hasHistory = conversation.messages.length > 2;
+  const [showLast, setShowLast] = useState(false);
+  const earlier = earlierExchanges(conversation, lastTranscription, 2);
 
   if (!hasResponse && !lastTranscription) {
     return null;
@@ -41,6 +60,20 @@ export const ResultsSection = ({
           </h4>
         </div>
         <div className="flex items-center gap-2 select-none">
+          {earlier.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowLast((v) => !v)}
+              className={cn(
+                "flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] transition-colors",
+                showLast ? "bg-primary text-primary-foreground border-primary" : "text-muted-foreground hover:bg-muted"
+              )}
+              title="Show the last 2 exchanges before this one"
+            >
+              <HistoryIcon className="h-3 w-3" />
+              Last {earlier.length}
+            </button>
+          )}
           <span className="text-[9px] text-muted-foreground/50 bg-muted/50 px-1 rounded">
             {modKey}+K
           </span>
@@ -52,6 +85,22 @@ export const ResultsSection = ({
           {lastAIResponse && <CopyButton content={lastAIResponse} />}
         </div>
       </div>
+
+      {/* The last 2 finished exchanges (opt-in, so the live answer stays uncluttered) */}
+      {showLast && earlier.length > 0 && (
+        <div className="space-y-2 rounded-md border border-dashed p-2 max-h-56 overflow-y-auto">
+          {earlier.map((ex) => (
+            <div key={ex.id} className="space-y-1">
+              <p className="text-[11px] text-muted-foreground">
+                <span className="font-semibold">System:</span> {ex.heard}
+              </p>
+              <div className="prose prose-sm max-w-none dark:prose-invert text-[12px]">
+                <Markdown>{ex.answer}</Markdown>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* RESPONSE MODE: System as text, then AI response */}
       {!conversationMode && (

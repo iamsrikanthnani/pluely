@@ -1,0 +1,31 @@
+#!/bin/bash
+# Stand-in for xcodebuild, used ONLY to build cidre's tiny Objective-C helper libs with clang
+# when full Xcode is not installed. Each target "X" is pomace/X/X.m -> libX.a.
+set -u
+proj=""; arch="arm64"; config="Debug"; symroot=""; targets=(); min=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -project) proj="$2"; shift 2;;
+    -arch) arch="$2"; shift 2;;
+    -configuration) config="$2"; shift 2;;
+    -target) targets+=("$2"); shift 2;;
+    -sdk|-destination) shift 2;;
+    SYMROOT=*) symroot="${1#SYMROOT=}"; shift;;
+    MACOSX_DEPLOYMENT_TARGET=*) min="${1#MACOSX_DEPLOYMENT_TARGET=}"; shift;;
+    *) shift;;
+  esac
+done
+dir="$(cd "$(dirname "$proj")" && pwd)"
+sdk="$(xcrun --sdk macosx --show-sdk-path)"
+out="$symroot/$config"; mkdir -p "$out"
+for t in "${targets[@]}"; do
+  src="$dir/$t/$t.m"; obj="$out/$t.o"; lib="$out/lib$t.a"; rm -f "$lib"
+  if [ -f "$src" ] && clang -c -fobjc-arc -fmodules -arch "$arch" -isysroot "$sdk" \
+       -mmacosx-version-min="${min:-11.0}" -I "$dir/$t" -I "$dir" -o "$obj" "$src" 2>"$out/$t.err"; then
+    ar rcs "$lib" "$obj"
+  else
+    echo "shim: $t failed/missing, emitting empty lib" >&2; head -3 "$out/$t.err" >&2 2>/dev/null
+    : > "$out/empty.c"; clang -c -arch "$arch" -o "$out/empty.o" "$out/empty.c"; ar rcs "$lib" "$out/empty.o"
+  fi
+done
+exit 0

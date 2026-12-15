@@ -9,7 +9,6 @@ import {
   Input,
   Textarea,
 } from "@/components";
-import { GenerateSystemPrompt } from "./Generate";
 import { SparklesIcon } from "lucide-react";
 
 interface CreateEditDialogProps {
@@ -39,7 +38,6 @@ export const CreateEditDialog = ({
   form,
   setForm,
   onSave,
-  onGenerate,
   isEditing = false,
   isSaving = false,
 }: CreateEditDialogProps) => {
@@ -64,7 +62,6 @@ export const CreateEditDialog = ({
                   : "Define a new AI behavior and personality."}
               </DialogDescription>
             </div>
-            <GenerateSystemPrompt onGenerate={onGenerate} />
           </div>
         </DialogHeader>
         <div className="space-y-4 py-4 px-6 overflow-y-auto flex-1">
